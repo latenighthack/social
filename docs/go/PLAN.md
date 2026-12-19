@@ -69,9 +69,11 @@ Pending / external:
   -Dmaven.repo.local=…/.fh/maven`.
 - protoc-gen-kt bytes redaction in `toString()` (branch `security/redact-bytes-tostring`): needs a
   generator release and Fullhouse `protocGenKt` pin bump.
-- S3 content and avatars (branch `s3/avatars`): KMP RemoteAssets client + durable resumable uploader,
+- S3 content and avatars — merged (5ba7693), green on Kotlin / Go memory / Go SQLite: KMP RemoteAssets client + durable resumable uploader,
   `avatars-domain` (on-device metadata stripping, per-variant AES-GCM, disclosure in the signed
   profile Avatar, publish after finalize), socialtestd content flags, large tests on filesystem / S3 /
   CDN. Open: platform thumbnail generation, profile disclosures readable by anyone with the profile id
-  (keyspace 3 is open), content Owner hook unset in socialtestd.
-- S4/S5 milestones: relationships, slowpostd composition.
+  (keyspace 3 is open), content Owner hook unset in socialtestd, room avatars still legacy plaintext,
+  no avatar watch use case, content keys visible in generated `toString()` until the redaction release.
+- S4 relationships: in progress (branch `s4/relationships`).
+- S5 slowpostd composition: waiting on the owner's review of the slowpostd plan.
