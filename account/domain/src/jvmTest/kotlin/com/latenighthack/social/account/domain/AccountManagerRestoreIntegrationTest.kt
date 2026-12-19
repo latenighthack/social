@@ -1,5 +1,7 @@
 package com.latenighthack.social.account.domain
 
+import com.latenighthack.ktbuf.net.RpcResponseException
+import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktcrypto.Secp256r1KeyPair
 import com.latenighthack.ktcrypto.encode
@@ -51,15 +53,19 @@ class AccountManagerRestoreIntegrationTest {
                 keySource = firstKeySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = firstKeySource,
+                readAuthority = firstKeySource,
             )
             first.start(firstLockers)
             val firstReady = first.lifecycle.first { it is Lifecycle.Ready } as Lifecycle.Ready
             // Ready is offline-first; wait for the connected-tick init to create the AccountState
-            // on the server before the second device probes for it.
+            // on the server before the second device probes for it. Until the room is locked a Go
+            // server denies even the owner's read of it (owner-only keyspaces need a lock to prove).
             val firstState = firstLockers.typed(
                 AccountKeyspaces.ACCOUNT_STATE, AccountState::toByteArray, AccountState.Companion::fromByteArray,
             )
-            while (firstState.getLocker(firstReady.privateRoom, AccountKeyspaces.ACCOUNT_STATE_LOCKER) == null) {
+            while (runCatching { firstState.getLocker(firstReady.privateRoom, AccountKeyspaces.ACCOUNT_STATE_LOCKER) }
+                    .onFailure { if (it !is RpcResponseException || it.code != Codes.PERMISSION_DENIED) throw it }
+                    .getOrNull() == null) {
                 delay(50)
             }
 
@@ -73,6 +79,7 @@ class AccountManagerRestoreIntegrationTest {
                 keySource = secondKeySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = secondKeySource,
+                readAuthority = secondKeySource,
             )
             second.start(secondLockers)
             assertTrue(second.lifecycle.first() is Lifecycle.NoAccount)
@@ -111,6 +118,7 @@ class AccountManagerRestoreIntegrationTest {
                 keySource = keySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = keySource,
+                readAuthority = keySource,
             )
             manager.start(lockers)
 

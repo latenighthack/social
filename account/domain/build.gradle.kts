@@ -16,6 +16,8 @@ kotlin {
                 api(libs.lockers.connector)
                 api(libs.ktcrypto.library)
                 api(libs.ktstore.library)
+                // RpcResponseException/Codes: a Go server's owner-only denial during restore.
+                implementation(libs.ktbuf.library)
             }
         }
         val jvmTest by getting {

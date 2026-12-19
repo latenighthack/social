@@ -16,7 +16,7 @@ class IdentityTransitionRegressionTest {
         val client = com.latenighthack.lockers.connector.LockersClient.create(rpcClient=offline,
             database=Database(com.latenighthack.lockers.connector.ConnectorStorage.configuration("review-restore"), InMemoryStoreDelegate()),
             keyValueStore=KeyValueStore(InMemoryKeyValueStoreDelegate()), keySource=AccountKeySource(account),
-            appVersion=com.latenighthack.lockers.common.v1.Version(0,0,1))
+            appVersion=com.latenighthack.lockers.common.v1.Version(0,0,1), readAuthority=AccountKeySource(account))
         account.start(client)
         try {
             delay(50)

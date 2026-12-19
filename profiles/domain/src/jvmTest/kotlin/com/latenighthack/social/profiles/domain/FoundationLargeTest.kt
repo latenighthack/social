@@ -1,10 +1,14 @@
 package com.latenighthack.social.profiles.domain
 
 import com.latenighthack.ktbuf.net.RpcClient
+import com.latenighthack.ktbuf.net.RpcResponseException
+import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.InMemoryKeyValueStoreDelegate
 import com.latenighthack.ktstore.InMemoryStoreDelegate
 import com.latenighthack.ktstore.KeyValueStore
+import com.latenighthack.lockers.common.v1.LockerId
+import com.latenighthack.lockers.common.v1.LockerKeyspace
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.ConnectorStorage
 import com.latenighthack.lockers.connector.LockerWriteException
@@ -13,6 +17,7 @@ import com.latenighthack.social.account.domain.AccountKeySource
 import com.latenighthack.social.account.domain.AccountManager
 import com.latenighthack.social.account.domain.AccountManager.Lifecycle
 import com.latenighthack.social.account.domain.AccountManagerImpl
+import com.latenighthack.social.largetest.ServerKind
 import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.social.profiles.v1.Profile
 import com.latenighthack.social.profiles.v1.ProfileId
@@ -36,7 +41,8 @@ import kotlin.test.assertTrue
 /**
  * S1 Foundation large tests: the unmodified KMP client domain managers against a real server. They
  * run on the in-process Kotlin server (`jvmTest`) and on the Go `socialtestd` (`jvmGoTest`), with
- * identical bodies and assertions.
+ * identical bodies and assertions, except where the Go server's owner-only reads of the account room
+ * (docs/keyspaces.md) differ from the Kotlin server's world-readable ciphertext.
  */
 class FoundationLargeTest {
 
@@ -52,6 +58,7 @@ class FoundationLargeTest {
         val account = AccountManagerImpl(KeyValueStore(persistence.accountKeys))
         val profiles = MyProfilesManagerImpl(account)
         private val keys = AccountKeySource(account)
+        private val profileKeys = ProfileKeySource(profiles, keys)
         private val rpcClient = rpc
         lateinit var lockers: LockersClient
 
@@ -65,7 +72,8 @@ class FoundationLargeTest {
                 keyValueStore = KeyValueStore(persistence.connectorState),
                 keySource = keys,
                 appVersion = Version(0, 0, 1),
-                lockKeySource = ProfileKeySource(profiles, keys),
+                lockKeySource = profileKeys,
+                readAuthority = profileKeys,
             )
             account.start(lockers)
             profiles.start(lockers)
@@ -89,6 +97,7 @@ class FoundationLargeTest {
 
         fun profileClient() = lockers.typed(ProfileKeyspaces.PROFILE, Profile::toByteArray, Profile.Companion::fromByteArray)
         fun sourceClient() = lockers.typed(ProfileKeyspaces.PROFILE_SOURCE, ProfileSource::toByteArray, ProfileSource.Companion::fromByteArray)
+        fun accountStateClient() = lockers.typed(ACCOUNT_STATE, ::rawBytes, ::rawBytes)
     }
 
     private suspend fun device(rpc: RpcClient, persistence: Persistence = Persistence()) = Device(rpc, persistence).open()
@@ -180,22 +189,51 @@ class FoundationLargeTest {
             val sources = stranger.sourceClient()
             val profiles = stranger.profileClient()
 
-            // Locked lockers are world-readable ciphertext: the account-room source carries only the
-            // sealed key, which a different account cannot open.
-            val source = sources.getLocker(accountRoom, profile.toSourceLockerId())
-            assertNotNull(source)
-            assertTrue(source.privateKey.isEmpty(), "plaintext profile key was readable")
-            assertTrue(source.encryptedPrivateKey.isNotEmpty())
-            assertFails { stranger.account.unprotectSecret("profile/${profile.rawValue.toList()}", source.encryptedPrivateKey) }
-            assertTrue(owner.account.unprotectSecret("profile/${profile.rawValue.toList()}", source.encryptedPrivateKey).isNotEmpty())
+            // The owner's own client reads the sealed source, which only its account key opens.
+            val ownSource = owner.sourceClient().getLocker(accountRoom, profile.toSourceLockerId())
+            assertNotNull(ownSource)
+            assertTrue(ownSource.privateKey.isEmpty(), "plaintext profile key was stored")
+            assertTrue(owner.account.unprotectSecret("profile/${profile.rawValue.toList()}", ownSource.encryptedPrivateKey).isNotEmpty())
 
-            // Writes are rejected by the server with the lock failure, in both rooms.
-            sources.subscribeToRoom(accountRoom)
-            val accountWrite = assertFailsWith<LockerWriteException> {
-                sources.updateLocker(accountRoom, profile.toSourceLockerId()) { it }
+            when (server.kind) {
+                ServerKind.KOTLIN -> {
+                    // Locked lockers are world-readable ciphertext: the account-room source carries only
+                    // the sealed key, which a different account cannot open.
+                    val source = sources.getLocker(accountRoom, profile.toSourceLockerId())
+                    assertNotNull(source)
+                    assertTrue(source.privateKey.isEmpty(), "plaintext profile key was readable")
+                    assertTrue(source.encryptedPrivateKey.isNotEmpty())
+                    assertFails { stranger.account.unprotectSecret("profile/${profile.rawValue.toList()}", source.encryptedPrivateKey) }
+                }
+                ServerKind.GO -> {
+                    // The account room's keyspaces are owner-only: another account's reads are denied
+                    // outright, and its whole-room snapshot and subscription never carry them.
+                    for (read in listOf<suspend () -> Unit>(
+                        { sources.getLocker(accountRoom, profile.toSourceLockerId()) },
+                        { stranger.accountStateClient().getLocker(accountRoom, ACCOUNT_STATE_LOCKER) },
+                    )) {
+                        assertEquals(Codes.PERMISSION_DENIED, assertFailsWith<RpcResponseException> { read() }.code)
+                    }
+                    sources.subscribeToRoom(accountRoom)
+                    assertEquals(emptyMap(), sources.getAllLockers(accountRoom))
+                    assertEquals(emptyMap(), sources.watchAll(accountRoom).first())
+                }
             }
-            assertTrue(accountWrite.message!!.startsWith(LOCKED), accountWrite.message)
 
+            // Writes are rejected by the server, in both rooms.
+            sources.subscribeToRoom(accountRoom)
+            val accountWrite = assertFails { sources.updateLocker(accountRoom, profile.toSourceLockerId()) { it } }
+            when (server.kind) {
+                ServerKind.KOTLIN -> assertTrue(accountWrite is LockerWriteException && accountWrite.message!!.startsWith(LOCKED), accountWrite.message)
+                // The write's read of the current locker is already denied.
+                ServerKind.GO -> assertTrue(
+                    (accountWrite is RpcResponseException && accountWrite.code == Codes.PERMISSION_DENIED) ||
+                        (accountWrite is LockerWriteException && accountWrite.message!!.startsWith(LOCKED)),
+                    accountWrite.toString(),
+                )
+            }
+
+            // Profile disclosures stay readable by everyone, on both servers.
             profiles.subscribeToRoom(profile.toRoomId())
             assertEquals("Owner", profiles.getLocker(profile.toRoomId(), profile.toProfileLockerId())?.displayName())
             val profileWrite = assertFailsWith<LockerWriteException> {
@@ -302,9 +340,16 @@ class FoundationLargeTest {
         /** The server's lock rejection, identical on the Kotlin and Go servers. */
         const val LOCKED = "locker is locked; a signing key is required"
 
-        suspend fun assertFails(block: suspend () -> Unit) {
+        /** The account room's AccountState locker (account/domain `AccountKeyspaces`). */
+        val ACCOUNT_STATE = LockerKeyspace { value = 1L }
+        val ACCOUNT_STATE_LOCKER = LockerId(ByteArray(32), ACCOUNT_STATE)
+
+        suspend fun assertFails(block: suspend () -> Unit): Exception {
             val failure = try { block(); null } catch (e: Exception) { e }
             assertNotNull(failure, "expected the call to fail")
+            return failure
         }
     }
 }
+
+private fun rawBytes(bytes: ByteArray): ByteArray = bytes

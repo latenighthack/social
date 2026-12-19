@@ -9,7 +9,9 @@ its last configuration containing V1 message stores. Keep account identity and c
 
 The [compiled component](../bootstrap-example/src/main/kotlin/com/latenighthack/social/example/SocialComponent.kt)
 implements the provider interfaces, supplies `Database`, identity `KeyValueStore`, RPC and
-HTTP clients, and chooses `RoomsKeySource` as the top `LockKeySource`. Account providers bind
+HTTP clients, and chooses `RoomsKeySource` as the top `LockKeySource` and `ProfileKeySource` as the
+`RoomReadAuthority` (pass it as `readAuthority`; the Go server serves the account room's keyspaces only to
+the owner's proof, see [keyspaces](keyspaces.md)). Account providers bind
 `AccountSession` automatically. The shared `SocialTaskScope` owns all manager jobs; override
 its provider to use an application-owned parent if needed. Only the consuming component runs
 kotlin-inject KSP. The example is compiled and exercised by `:bootstrap-example:test`.
@@ -30,7 +32,8 @@ messages and uploads belong to the committed account; sign-out immediately withd
 Persisted credentials may adopt legacy ownerless rows, but a new identity never inherits them.
 Background work retries within its owned coroutine tree; cancellation propagates.
 
-An app without rooms chooses `ProfileKeySource` as its top lock source and implements only the
+An app without rooms chooses `ProfileKeySource` as its top lock source (an app without profiles uses
+`AccountKeySource` for both) and implements only the
 provider interfaces required by its features. Contacts, receipts and typing use synced lockers;
 they do not introduce separate local databases.
 

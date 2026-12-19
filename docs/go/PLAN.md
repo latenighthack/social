@@ -56,8 +56,9 @@ moves immediately; fixed PRF input; race-free on Postgres), public `social` pack
 passkey and secret-storage adapters.
 
 Pending / external:
-- Owner-only reads for account room + profile-private keyspaces (Lockers `AccessPolicyProvider`,
-  `RoomReadAuthority` connector hook) — Lockers in progress; then Social policy + hook + flip S1 (c).
+- Owner-only reads (branch `go/owner-only`): `social.AccessPolicy` makes keyspaces 1, 2, 8, 10 (account
+  room) owner-only on Go; `AccountKeySource`/`ProfileKeySource` are the connector's `RoomReadAuthority`;
+  S1 (c) asserts denial on Go. Needs a lockers release with the connector hook (local Fullhouse only).
 - `HostDeps.Owned` owner-routed wakes for expiry partitions — Lockers in progress.
 - ktcrypto 0.1.1 (AES-GCM AAD, HMAC, HKDF, Node RNG): local Fullhouse only; needs external release.
   Until then build with `-PfhWorkspace=…/.fh-worktrees/ktcrypto-aead-hkdf/.fh/dependencies.json

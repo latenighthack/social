@@ -52,7 +52,10 @@ carry upload capabilities.
 ## Public entry point
 
 `social.Extensions(ctx, social.Config{...})` (package `github.com/latenighthack/social/go/social`) returns
-only the selected features as `lockers.Extension`s. Consumers in other modules use this package and
+the selected features as `lockers.Extension`s, plus Social's owner-only read policy, which is always
+included. Hosts composing Social another way pass `social.AccessPolicy` to `lockers.Config.AccessPolicy`
+(socialtestd does). The policy makes the account room's keyspaces (1, 2, 8, 10) readable only by the
+account's own sessions; see `docs/keyspaces.md`. Consumers in other modules use this package and
 `socialtest`; everything under `internal/` is private. Rooms Join is custodial and must not be enabled
 for Slowpost.
 

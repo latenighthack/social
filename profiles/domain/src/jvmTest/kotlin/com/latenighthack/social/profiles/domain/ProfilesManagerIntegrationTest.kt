@@ -22,13 +22,15 @@ class ProfilesManagerIntegrationTest {
             val accountA = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
             val keySourceA = AccountKeySource(accountA)
             val myProfilesA = MyProfilesManagerImpl(accountA)
+            val profileKeysA = ProfileKeySource(myProfilesA, keySourceA)
             val lockersA = LockersClient.create(
                 rpcClient = server.rpcClient,
                 database = com.latenighthack.ktstore.Database(com.latenighthack.lockers.connector.ConnectorStorage.configuration("social-test-${kotlin.random.Random.nextLong()}", com.latenighthack.social.profiles.domain.ProfilesStorage.definitions), com.latenighthack.ktstore.InMemoryStoreDelegate()),
                 keyValueStore = KeyValueStore(InMemoryKeyValueStoreDelegate()),
                 keySource = keySourceA,
                 appVersion = Version(0, 0, 1),
-                lockKeySource = ProfileKeySource(myProfilesA, keySourceA),
+                lockKeySource = profileKeysA,
+                readAuthority = profileKeysA,
             )
             accountA.start(lockersA)
             myProfilesA.start(lockersA)
@@ -46,6 +48,7 @@ class ProfilesManagerIntegrationTest {
                 keySource = keySourceB,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = keySourceB,
+                readAuthority = keySourceB,
             )
             accountB.start(lockersB)
             accountB.createAccount()

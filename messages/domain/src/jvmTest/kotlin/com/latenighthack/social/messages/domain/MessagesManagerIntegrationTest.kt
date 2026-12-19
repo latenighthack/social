@@ -223,6 +223,8 @@ class MessagesManagerIntegrationTest {
                     party.messages.send(room, Draft { text = "private queued message" })
                     party.account.signOut()
                     party.account.createAccount()
+                    // A new account is Ready once its private room is locked on the server.
+                    party.account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
                     assertFailsWith<IllegalStateException> { party.rooms.createInviteCode(room) }
                     assertFailsWith<IllegalStateException> { party.rooms.deriveChildRoomId(room, "private", byteArrayOf(1)) }
                     party.messages.start(party.lockers)

@@ -18,10 +18,11 @@ class SignOutIsolationRegressionTest {
         val account = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
         val keys = AccountKeySource(account)
         val profiles = MyProfilesManagerImpl(account)
+        val profileKeys = ProfileKeySource(profiles, keys)
         val lockers = LockersClient.create(rpcClient=rpc,
             database=Database(ConnectorStorage.configuration("review-profiles-${kotlin.random.Random.nextLong()}"), InMemoryStoreDelegate()),
             keyValueStore=KeyValueStore(InMemoryKeyValueStoreDelegate()), keySource=keys, appVersion=Version(0,0,1),
-            lockKeySource=ProfileKeySource(profiles,keys))
+            lockKeySource=profileKeys, readAuthority=profileKeys)
         account.start(lockers); profiles.start(lockers); account.createAccount()
         account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
         return Party(account, profiles, lockers)

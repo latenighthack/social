@@ -36,6 +36,7 @@ class MyProfilesManagerIntegrationTest {
                 keySource = accountKeySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = lockKeySource,
+                readAuthority = lockKeySource,
             )
             account.start(lockers)
             myProfiles.start(lockers)

@@ -23,6 +23,7 @@ import (
 	"github.com/latenighthack/lockers/go/lockers"
 	"github.com/latenighthack/social/go/internal/login"
 	"github.com/latenighthack/social/go/internal/login/passkey"
+	"github.com/latenighthack/social/go/social"
 	"github.com/latenighthack/social/go/socialtest"
 )
 
@@ -194,7 +195,8 @@ func runWith(ctx context.Context, args []string, stdout io.Writer, getenv func(s
 		return err
 	}
 	defer cleanup()
-	cfg := lockers.Config{Storage: lockers.StorageMemory, AdminToken: *admin, PeerToken: *peer}
+	// Social's owner-only read policy, as every Social host serves it (social.Extensions).
+	cfg := lockers.Config{Storage: lockers.StorageMemory, AdminToken: *admin, PeerToken: *peer, AccessPolicy: social.AccessPolicy}
 	if *dsn != "" {
 		cfg.Storage, cfg.DSN = lockers.StorageSQLite, *dsn
 	}
