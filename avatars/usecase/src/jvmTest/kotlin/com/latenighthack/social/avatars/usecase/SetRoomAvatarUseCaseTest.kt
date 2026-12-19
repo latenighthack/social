@@ -5,10 +5,12 @@ import assertk.assertions.isEqualTo
 import com.latenighthack.lockers.common.v1.RoomId
 import com.latenighthack.lockers.connector.LockersClient
 import com.latenighthack.social.profiles.v1.ProfileId
+import com.latenighthack.social.remotecontent.domain.AssetUpload
 import com.latenighthack.social.remotecontent.domain.RemoteContentUploader
 import com.latenighthack.social.remotecontent.domain.Upload
 import com.latenighthack.social.remotecontent.domain.UploadStatus
 import com.latenighthack.social.remotecontent.v1.ContentId
+import com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
 import com.latenighthack.social.rooms.domain.RoomsManager
 import com.latenighthack.social.rooms.domain.avatar
 import com.latenighthack.social.rooms.v1.InviteCode
@@ -32,6 +34,8 @@ class SetRoomAvatarUseCaseTest {
 
         override fun watchUploads(): Flow<List<Upload>> = flowOf(emptyList())
         override fun watchUpload(contentId: ContentId): Flow<Upload?> = flowOf(null)
+        override suspend fun enqueueAsset(reservation: ReserveAssetResponse, bytes: ByteArray, sha256: ByteArray): AssetUpload = error("unused")
+        override fun watchAssetUpload(assetId: String, variant: String): Flow<AssetUpload?> = error("unused")
     }
 
     private class FakeRooms : RoomsManager {

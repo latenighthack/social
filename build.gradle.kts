@@ -78,5 +78,7 @@ tasks.register("goLargeTest") {
     dependsOn(
         ":account-domain:jvmGoTest", ":profiles-domain:jvmGoTest",
         ":account-domain:jvmGoSqliteTest", ":profiles-domain:jvmGoSqliteTest",
+        ":remote-content-domain:jvmGoTest", ":avatars-domain:jvmGoTest",
+        ":remote-content-domain:jvmGoSqliteTest", ":avatars-domain:jvmGoSqliteTest",
     )
 }

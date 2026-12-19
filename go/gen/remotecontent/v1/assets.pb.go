@@ -561,6 +561,131 @@ func (x *ResolveAssetResponse) GetSha256() []byte {
 	return nil
 }
 
+// Device-local durable record of one asset variant whose ciphertext has not yet been accepted. The
+// client reserves first (the asset id is server-minted), encrypts, then records the bytes here so a
+// background loop can PUT and finalize them, surviving restarts. Never sent over the wire. Keyed by
+// asset id and variant; removed once finalized.
+type PendingAssetUpload struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	AssetId string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	Variant string                 `protobuf:"bytes,2,opt,name=variant,proto3" json:"variant,omitempty"`
+	// The write capability from ReserveAsset. Secret: never logged.
+	Upload *UploadCapability `protobuf:"bytes,3,opt,name=upload,proto3" json:"upload,omitempty"`
+	// The exact bytes to upload (already encrypted by the caller).
+	Bytes []byte `protobuf:"bytes,4,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	// SHA-256 of bytes, sent at finalize.
+	Sha256 []byte `protobuf:"bytes,5,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	// True once a PUT was accepted: a resumed upload goes straight to finalize. Cleared when finalize
+	// reports that the staged bytes are missing or differ, so the next attempt PUTs again.
+	Uploaded        bool   `protobuf:"varint,6,opt,name=uploaded,proto3" json:"uploaded,omitempty"`
+	CreatedAtMillis int64  `protobuf:"varint,7,opt,name=created_at_millis,json=createdAtMillis,proto3" json:"created_at_millis,omitempty"`
+	OwnerAccountId  string `protobuf:"bytes,8,opt,name=owner_account_id,json=ownerAccountId,proto3" json:"owner_account_id,omitempty"`
+	Attempts        int64  `protobuf:"varint,9,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	FailureReason   string `protobuf:"bytes,10,opt,name=failure_reason,json=failureReason,proto3" json:"failure_reason,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *PendingAssetUpload) Reset() {
+	*x = PendingAssetUpload{}
+	mi := &file_remotecontent_v1_assets_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PendingAssetUpload) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PendingAssetUpload) ProtoMessage() {}
+
+func (x *PendingAssetUpload) ProtoReflect() protoreflect.Message {
+	mi := &file_remotecontent_v1_assets_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PendingAssetUpload.ProtoReflect.Descriptor instead.
+func (*PendingAssetUpload) Descriptor() ([]byte, []int) {
+	return file_remotecontent_v1_assets_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *PendingAssetUpload) GetAssetId() string {
+	if x != nil {
+		return x.AssetId
+	}
+	return ""
+}
+
+func (x *PendingAssetUpload) GetVariant() string {
+	if x != nil {
+		return x.Variant
+	}
+	return ""
+}
+
+func (x *PendingAssetUpload) GetUpload() *UploadCapability {
+	if x != nil {
+		return x.Upload
+	}
+	return nil
+}
+
+func (x *PendingAssetUpload) GetBytes() []byte {
+	if x != nil {
+		return x.Bytes
+	}
+	return nil
+}
+
+func (x *PendingAssetUpload) GetSha256() []byte {
+	if x != nil {
+		return x.Sha256
+	}
+	return nil
+}
+
+func (x *PendingAssetUpload) GetUploaded() bool {
+	if x != nil {
+		return x.Uploaded
+	}
+	return false
+}
+
+func (x *PendingAssetUpload) GetCreatedAtMillis() int64 {
+	if x != nil {
+		return x.CreatedAtMillis
+	}
+	return 0
+}
+
+func (x *PendingAssetUpload) GetOwnerAccountId() string {
+	if x != nil {
+		return x.OwnerAccountId
+	}
+	return ""
+}
+
+func (x *PendingAssetUpload) GetAttempts() int64 {
+	if x != nil {
+		return x.Attempts
+	}
+	return 0
+}
+
+func (x *PendingAssetUpload) GetFailureReason() string {
+	if x != nil {
+		return x.FailureReason
+	}
+	return ""
+}
+
 var File_remotecontent_v1_assets_proto protoreflect.FileDescriptor
 
 const file_remotecontent_v1_assets_proto_rawDesc = "" +
@@ -607,7 +732,19 @@ const file_remotecontent_v1_assets_proto_rawDesc = "" +
 	"\tmime_type\x18\x03 \x01(\tR\bmimeType\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\x12\x16\n" +
-	"\x06sha256\x18\x05 \x01(\fR\x06sha2562\xc7\x03\n" +
+	"\x06sha256\x18\x05 \x01(\fR\x06sha256\"\x81\x03\n" +
+	"\x12PendingAssetUpload\x12\x19\n" +
+	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x18\n" +
+	"\avariant\x18\x02 \x01(\tR\avariant\x12S\n" +
+	"\x06upload\x18\x03 \x01(\v2;.com.latenighthack.social.remotecontent.v1.UploadCapabilityR\x06upload\x12\x14\n" +
+	"\x05bytes\x18\x04 \x01(\fR\x05bytes\x12\x16\n" +
+	"\x06sha256\x18\x05 \x01(\fR\x06sha256\x12\x1a\n" +
+	"\buploaded\x18\x06 \x01(\bR\buploaded\x12*\n" +
+	"\x11created_at_millis\x18\a \x01(\x03R\x0fcreatedAtMillis\x12(\n" +
+	"\x10owner_account_id\x18\b \x01(\tR\x0eownerAccountId\x12\x1a\n" +
+	"\battempts\x18\t \x01(\x03R\battempts\x12%\n" +
+	"\x0efailure_reason\x18\n" +
+	" \x01(\tR\rfailureReason2\xc7\x03\n" +
 	"\fRemoteAssets\x12\x8f\x01\n" +
 	"\fReserveAsset\x12>.com.latenighthack.social.remotecontent.v1.ReserveAssetRequest\x1a?.com.latenighthack.social.remotecontent.v1.ReserveAssetResponse\x12\x92\x01\n" +
 	"\rFinalizeAsset\x12?.com.latenighthack.social.remotecontent.v1.FinalizeAssetRequest\x1a@.com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse\x12\x8f\x01\n" +
@@ -626,7 +763,7 @@ func file_remotecontent_v1_assets_proto_rawDescGZIP() []byte {
 	return file_remotecontent_v1_assets_proto_rawDescData
 }
 
-var file_remotecontent_v1_assets_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_remotecontent_v1_assets_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_remotecontent_v1_assets_proto_goTypes = []any{
 	(*ReserveAssetRequest)(nil),   // 0: com.latenighthack.social.remotecontent.v1.ReserveAssetRequest
 	(*UploadHeader)(nil),          // 1: com.latenighthack.social.remotecontent.v1.UploadHeader
@@ -636,21 +773,23 @@ var file_remotecontent_v1_assets_proto_goTypes = []any{
 	(*FinalizeAssetResponse)(nil), // 5: com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse
 	(*ResolveAssetRequest)(nil),   // 6: com.latenighthack.social.remotecontent.v1.ResolveAssetRequest
 	(*ResolveAssetResponse)(nil),  // 7: com.latenighthack.social.remotecontent.v1.ResolveAssetResponse
+	(*PendingAssetUpload)(nil),    // 8: com.latenighthack.social.remotecontent.v1.PendingAssetUpload
 }
 var file_remotecontent_v1_assets_proto_depIdxs = []int32{
 	1, // 0: com.latenighthack.social.remotecontent.v1.UploadCapability.headers:type_name -> com.latenighthack.social.remotecontent.v1.UploadHeader
 	2, // 1: com.latenighthack.social.remotecontent.v1.ReserveAssetResponse.upload:type_name -> com.latenighthack.social.remotecontent.v1.UploadCapability
-	0, // 2: com.latenighthack.social.remotecontent.v1.RemoteAssets.ReserveAsset:input_type -> com.latenighthack.social.remotecontent.v1.ReserveAssetRequest
-	4, // 3: com.latenighthack.social.remotecontent.v1.RemoteAssets.FinalizeAsset:input_type -> com.latenighthack.social.remotecontent.v1.FinalizeAssetRequest
-	6, // 4: com.latenighthack.social.remotecontent.v1.RemoteAssets.ResolveAsset:input_type -> com.latenighthack.social.remotecontent.v1.ResolveAssetRequest
-	3, // 5: com.latenighthack.social.remotecontent.v1.RemoteAssets.ReserveAsset:output_type -> com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
-	5, // 6: com.latenighthack.social.remotecontent.v1.RemoteAssets.FinalizeAsset:output_type -> com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse
-	7, // 7: com.latenighthack.social.remotecontent.v1.RemoteAssets.ResolveAsset:output_type -> com.latenighthack.social.remotecontent.v1.ResolveAssetResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2, // 2: com.latenighthack.social.remotecontent.v1.PendingAssetUpload.upload:type_name -> com.latenighthack.social.remotecontent.v1.UploadCapability
+	0, // 3: com.latenighthack.social.remotecontent.v1.RemoteAssets.ReserveAsset:input_type -> com.latenighthack.social.remotecontent.v1.ReserveAssetRequest
+	4, // 4: com.latenighthack.social.remotecontent.v1.RemoteAssets.FinalizeAsset:input_type -> com.latenighthack.social.remotecontent.v1.FinalizeAssetRequest
+	6, // 5: com.latenighthack.social.remotecontent.v1.RemoteAssets.ResolveAsset:input_type -> com.latenighthack.social.remotecontent.v1.ResolveAssetRequest
+	3, // 6: com.latenighthack.social.remotecontent.v1.RemoteAssets.ReserveAsset:output_type -> com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
+	5, // 7: com.latenighthack.social.remotecontent.v1.RemoteAssets.FinalizeAsset:output_type -> com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse
+	7, // 8: com.latenighthack.social.remotecontent.v1.RemoteAssets.ResolveAsset:output_type -> com.latenighthack.social.remotecontent.v1.ResolveAssetResponse
+	6, // [6:9] is the sub-list for method output_type
+	3, // [3:6] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_remotecontent_v1_assets_proto_init() }
@@ -664,7 +803,7 @@ func file_remotecontent_v1_assets_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_remotecontent_v1_assets_proto_rawDesc), len(file_remotecontent_v1_assets_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

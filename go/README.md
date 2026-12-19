@@ -49,6 +49,13 @@ paths, plus the `RemoteAssets` reserve → upload → finalize → resolve servi
 `Wake.Schedule`; there is no sweep loop. Never log request URLs or query strings for `/content`: they
 carry upload capabilities.
 
+`socialtestd -content-store=filesystem|s3` serves remote content (legacy CreateContent and
+RemoteAssets) under an `avatar` class. `-content-dir` picks the filesystem root (default: a temporary
+directory), `-content-s3-fake` runs gofakes3 in-process (required for `s3`; `-content-s3-fake-addr`
+pins its address; bucket `media`, prefix `social/`), `-content-upload=local|presigned` picks the
+upload capability, and `-content-cdn-base-url` delivers finalized objects from an unsigned CDN base URL
+by object key. The class is public: avatar bytes are client-side ciphertext.
+
 ## Public entry point
 
 `social.Extensions(ctx, social.Config{...})` (package `github.com/latenighthack/social/go/social`) returns
@@ -71,6 +78,12 @@ on a file-backed SQLite store). The fixture is `:social-large-test`; it builds `
 ```
 
 If the `replace` to kitkit does not resolve, pass `-Psocial.go.modfile=<go.mod copy with an absolute replace>`.
+
+S3 content and avatars: `RemoteAssetsLargeTest` (`:remote-content-domain`) and `EncryptedAvatarLargeTest`
+(`:avatars-domain`) run the same bodies against socialtestd on three content adapters (filesystem with
+service upload; fake S3 with presigned upload; fake S3 behind a CDN base URL, with a reverse proxy in
+the test as the CDN). They need RemoteAssets, so they are skipped under `jvmTest` and run under
+`jvmGoTest`/`jvmGoSqliteTest` (both part of `goLargeTest`).
 
 ## Background work contract (clustered hosts)
 

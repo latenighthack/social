@@ -6,7 +6,14 @@ import assertk.assertions.isEqualTo
 import assertk.assertions.isNotNull
 import assertk.assertions.hasSize
 import com.latenighthack.ktstore.Database
+import com.latenighthack.ktbuf.net.RpcResponseException
+import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.social.remotecontent.v1.ContentId
+import com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse
+import com.latenighthack.social.remotecontent.v1.PendingAssetUpload
+import com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
+import com.latenighthack.social.remotecontent.v1.ResolveAssetResponse
+import com.latenighthack.social.remotecontent.v1.UploadCapability
 import com.latenighthack.social.remotecontent.v1.copy
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.async
@@ -148,6 +155,82 @@ class RemoteContentUploaderTest {
         override suspend fun upload(bytes: ByteArray, mimeType: String?): CreatedContent = error("unused")
         override fun watchUpload(uploadUrl: String): Flow<TransferProgress?> = flowOf(null)
         override fun watchDownload(downloadUrl: String): Flow<TransferProgress?> = flowOf(null)
+
+        // RemoteAssets: staged PUTs by URL, finalized digests by "asset/variant". A finalize of a
+        // missing staged object fails like the server does (FAILED_PRECONDITION).
+        val puts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val finalizes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val staged = ConcurrentHashMap<String, ByteArray>()
+
+        override suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, assetId: String?) =
+            ReserveAssetResponse {
+                this.assetId = assetId ?: "asset${counter++}"
+                this.variant = variant
+                upload = UploadCapability { url = "put/${this@ReserveAssetResponse.assetId}/$variant"; method = "PUT"; maxBytes = sizeBytes }
+            }
+
+        override suspend fun putAsset(upload: UploadCapability, bytes: ByteArray) {
+            val attempt = attempts.merge(upload.url, 1, Int::plus)!!
+            if (attempt <= failuresBeforeSuccess) throw RuntimeException("transient failure")
+            puts += upload.url
+            staged[upload.url] = bytes
+        }
+
+        override suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray): FinalizeAssetResponse {
+            if (staged["put/$assetId/$variant"] == null) throw RpcResponseException("test", "POST", Codes.FAILED_PRECONDITION, "upload is not complete")
+            finalizes += "$assetId/$variant"
+            return FinalizeAssetResponse { this.assetId = assetId; this.variant = variant; this.sha256 = sha256 }
+        }
+
+        override suspend fun resolveAsset(assetId: String, variant: String): ResolveAssetResponse = error("unused")
+    }
+
+    @Test fun anAssetVariantIsPutThenFinalizedAndLeavesTheQueue() = runBlocking {
+        val database = RemoteContentStorage.inMemory("asset-upload"); database.open()
+        val fake = FakeRemoteContentClient()
+        val uploader = RemoteContentUploaderImpl(fake, database, retryIntervalMillis = 10)
+        try {
+            uploader.prepare(); uploader.start()
+            val reservation = fake.reserveAsset("avatar", "original", 3)
+            val upload = uploader.enqueueAsset(reservation, byteArrayOf(1, 2, 3), byteArrayOf(9))
+            awaitUntil { uploader.watchAssetUpload(upload.assetId, "original").first()?.status == UploadStatus.Completed }
+            kotlin.test.assertEquals(listOf("put/asset0/original"), fake.puts.toList())
+            kotlin.test.assertEquals(listOf("asset0/original"), fake.finalizes.toList())
+            kotlin.test.assertNull(PendingAssetUploadStore(database).getPending("asset0", "original"))
+        } finally { uploader.stopAndJoin(); database.close() }
+    }
+
+    @Test fun aResumedVariantWhoseBytesWereAcceptedGoesStraightToFinalize() = runBlocking {
+        val database = RemoteContentStorage.inMemory("asset-resume"); database.open()
+        val fake = FakeRemoteContentClient()
+        val reservation = fake.reserveAsset("avatar", "thumb", 1)
+        fake.staged[reservation.upload!!.url] = byteArrayOf(4)
+        val store = PendingAssetUploadStore(database)
+        val uploader = RemoteContentUploaderImpl(fake, database, retryIntervalMillis = 10)
+        try {
+            uploader.prepare()
+            // A previous process had the PUT accepted, then died before finalizing.
+            store.savePending(PendingAssetUpload { assetId = reservation.assetId; variant = "thumb"; upload = reservation.upload; bytes = byteArrayOf(4); uploaded = true })
+            uploader.start()
+            awaitUntil { uploader.watchAssetUpload(reservation.assetId, "thumb").first()?.status == UploadStatus.Completed }
+            kotlin.test.assertTrue(fake.puts.isEmpty(), "accepted bytes were PUT again")
+            kotlin.test.assertEquals(listOf("${reservation.assetId}/thumb"), fake.finalizes.toList())
+        } finally { uploader.stopAndJoin(); database.close() }
+    }
+
+    @Test fun aFinalizeThatFindsNoStagedBytesPutsAgain() = runBlocking {
+        val database = RemoteContentStorage.inMemory("asset-reput"); database.open()
+        val fake = FakeRemoteContentClient()
+        val reservation = fake.reserveAsset("avatar", "original", 1)
+        val uploader = RemoteContentUploaderImpl(fake, database, retryIntervalMillis = 10)
+        try {
+            uploader.prepare()
+            // Marked uploaded, but the server lost the staged bytes (for example an interrupted PUT).
+            PendingAssetUploadStore(database).savePending(PendingAssetUpload { assetId = reservation.assetId; variant = "original"; upload = reservation.upload; bytes = byteArrayOf(5); uploaded = true })
+            uploader.start()
+            awaitUntil { uploader.watchAssetUpload(reservation.assetId, "original").first()?.status == UploadStatus.Completed }
+            kotlin.test.assertEquals(listOf(reservation.upload!!.url), fake.puts.toList())
+        } finally { uploader.stopAndJoin(); database.close() }
     }
 
     private suspend fun awaitUntil(condition: suspend () -> Boolean) =

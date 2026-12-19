@@ -14,8 +14,12 @@ import kotlinx.coroutines.flow.asStateFlow
 
 import com.latenighthack.ktstore.Database
 import com.latenighthack.lockers.connector.LockersClient
+import com.latenighthack.ktbuf.net.RpcResponseException
+import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.social.remotecontent.v1.ContentId
+import com.latenighthack.social.remotecontent.v1.PendingAssetUpload
 import com.latenighthack.social.remotecontent.v1.PendingUpload
+import com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
 import com.latenighthack.social.runtime.*
 import com.latenighthack.social.remotecontent.v1.copy
 import kotlinx.coroutines.CancellationException
@@ -55,7 +59,10 @@ sealed interface UploadStatus {
     /** The HTTP PUT is in flight. */
     data object Uploading : UploadStatus
 
-    /** The bytes have been fully uploaded and are being served from the download URL. */
+    /**
+     * The bytes have been fully uploaded and are being served from the download URL; for an asset
+     * variant, they have been finalized.
+     */
     data object Completed : UploadStatus
 
     /** Bytes are retained durably; background retry is paused until the host chooses an action. */
@@ -66,6 +73,13 @@ sealed interface UploadStatus {
 data class Upload(
     val contentId: ContentId,
     val downloadUrl: String,
+    val status: UploadStatus,
+)
+
+/** An observable asset-variant upload (RemoteAssets), keyed by its server-minted id and variant. */
+data class AssetUpload(
+    val assetId: String,
+    val variant: String,
     val status: UploadStatus,
 )
 
@@ -96,6 +110,18 @@ interface RemoteContentUploader {
 
     /** A single upload's progress and status, or null if it is unknown to this session. */
     fun watchUpload(contentId: ContentId): Flow<Upload?>
+
+    /**
+     * RemoteAssets: durably queues [bytes] for a variant reserved with
+     * [RemoteContentClient.reserveAsset] and returns without waiting. The background loop PUTs them
+     * to the reservation's capability, then finalizes with [sha256]. It resumes after a restart: it
+     * PUTs again while the server has not accepted the bytes, and an already finalized variant (a
+     * duplicate finalize) counts as success. [UploadStatus.Completed] means finalized.
+     */
+    suspend fun enqueueAsset(reservation: ReserveAssetResponse, bytes: ByteArray, sha256: ByteArray): AssetUpload
+
+    /** A single asset variant's status, or null if it is unknown to this session. */
+    fun watchAssetUpload(assetId: String, variant: String): Flow<AssetUpload?>
 }
 
 /**
@@ -118,6 +144,7 @@ class RemoteContentUploaderImpl(
 
     override suspend fun prepare() = socialTelemetry.measure("remote_content", "prepare") { (run observedOperation@ {
         store.prepare()
+        assetStore.prepare()
 
         }) }
     override fun stop() = run { socialTelemetry.event("remote_content", "stop"); (run observedOperation@ {
@@ -130,11 +157,14 @@ class RemoteContentUploaderImpl(
     private var loadedOwner: String? = null
     private var loadedGeneration = -1L
     private val store = PendingUploadStore(database)
+    private val assetStore = PendingAssetUploadStore(database)
     private val stateMutex = Mutex()
 
     // Observable status per upload, keyed by content id bytes. Completed entries are retained (bytes
     // already dropped from the durable store, so this is metadata only) so observers see completion.
     private val uploads = MutableStateFlow<Map<List<Byte>, Upload>>(emptyMap())
+    // Asset variants by "assetId/variant", with the same retention as [uploads].
+    private val assetUploads = MutableStateFlow<Map<String, AssetUpload>>(emptyMap())
 
     // Nudges the drain loop to attempt immediately when a new upload is enqueued, instead of waiting
     // out the retry interval. Conflated: coalesced nudges are fine since the loop drains everything.
@@ -172,9 +202,7 @@ class RemoteContentUploaderImpl(
         val upload = Upload(created.contentId, created.downloadUrl, UploadStatus.Queued)
         stateMutex.withLock {
         check(session.currentOwner() == owner) { "account changed during upload creation" }
-        if (loadedOwner != owner || loadedGeneration != (session?.generation?.value ?: 0L)) {
-            uploads.value = emptyMap(); loadedOwner = owner; loadedGeneration = session?.generation?.value ?: 0L
-        }
+        resetProjectionFor(owner)
         store.savePending(PendingUpload {
             contentId = created.contentId
             ownerAccountId = owner
@@ -188,6 +216,40 @@ class RemoteContentUploaderImpl(
         wake.trySend(Unit)
         return upload
     }
+
+    private fun resetProjectionFor(owner: String) {
+        if (loadedOwner != owner || loadedGeneration != (session?.generation?.value ?: 0L)) {
+            uploads.value = emptyMap(); assetUploads.value = emptyMap()
+            loadedOwner = owner; loadedGeneration = session?.generation?.value ?: 0L
+        }
+    }
+
+    override suspend fun enqueueAsset(reservation: ReserveAssetResponse, bytes: ByteArray, sha256: ByteArray): AssetUpload =
+        socialTelemetry.measure("remote_content", "enqueueAsset") { withSession {
+            val capability = requireNotNull(reservation.upload) { "reservation has no upload capability" }
+            require(capability.maxBytes <= 0 || bytes.size <= capability.maxBytes) { "upload exceeds the reserved size" }
+            val owner = session.currentOwner()
+            val upload = AssetUpload(reservation.assetId, reservation.variant, UploadStatus.Queued)
+            stateMutex.withLock {
+                check(session.currentOwner() == owner) { "account changed during upload creation" }
+                resetProjectionFor(owner)
+                assetStore.savePending(PendingAssetUpload {
+                    assetId = reservation.assetId
+                    variant = reservation.variant
+                    this.upload = capability
+                    this.bytes = bytes
+                    this.sha256 = sha256
+                    ownerAccountId = owner
+                    createdAtMillis = Clock.System.now().toEpochMilliseconds()
+                })
+                assetUploads.update { (it + (assetKey(upload.assetId, upload.variant) to upload)).bounded() }
+            }
+            wake.trySend(Unit)
+            upload
+        } }
+
+    override fun watchAssetUpload(assetId: String, variant: String): Flow<AssetUpload?> =
+        combine(assetUploads, session.ownerChanges()) { map, owner -> if (owner != null && owner == loadedOwner && loadedGeneration == (session?.generation?.value ?: 0L)) map[assetKey(assetId, variant)] else null }.distinctUntilChanged()
 
     override suspend fun retry(contentId: ContentId): Unit = withSession {
         stateMutex.withLock {
@@ -219,7 +281,7 @@ class RemoteContentUploaderImpl(
         session.ownerChanges().collectLatest { owner ->
             stateMutex.withLock {
                 val generation = session?.generation?.value ?: 0L
-                if (loadedOwner != owner || loadedGeneration != generation) uploads.value = emptyMap()
+                if (loadedOwner != owner || loadedGeneration != generation) { uploads.value = emptyMap(); assetUploads.value = emptyMap() }
                 loadedOwner = owner; loadedGeneration = generation
             }
             if (owner != null && session != null) store.pages().collect { page ->
@@ -249,6 +311,13 @@ class RemoteContentUploaderImpl(
             }.toMap()
             stateMutex.withLock { uploads.update { (resumed + it).entries.toList().takeLast(1024).associate { it.toPair() } } }
         }
+        assetStore.pages().collect { page ->
+            val resumed = page.filter { session.owns(it.ownerAccountId) }.associate { pending ->
+                assetKey(pending.assetId, pending.variant) to
+                    AssetUpload(pending.assetId, pending.variant, failureStatus(pending.failureReason) ?: UploadStatus.Queued)
+            }
+            stateMutex.withLock { assetUploads.update { (resumed + it).bounded() } }
+        }
         while (true) {
             drainOnce()
             // Wait for a freshly enqueued upload, or fall through after the interval to retry
@@ -269,6 +338,14 @@ class RemoteContentUploaderImpl(
             oldestAge = maxOf(oldestAge, own.filter { it.createdAtMillis > 0 }.maxOfOrNull { (now - it.createdAtMillis).coerceAtLeast(0) / 1000.0 } ?: 0.0)
             for (batch in page.filter { session.owns(it.ownerAccountId) && it.failureReason.isEmpty() }.chunked(4)) kotlinx.coroutines.coroutineScope {
                 batch.map { pending -> launch { transfer(pending) } }.forEach { it.join() }
+            }
+        }
+        assetStore.pages().collect { page ->
+            val own = page.filter { session.owns(it.ownerAccountId) && it.failureReason.isEmpty() }
+            queueDepth += own.size
+            oldestAge = maxOf(oldestAge, own.filter { it.createdAtMillis > 0 }.maxOfOrNull { (now - it.createdAtMillis).coerceAtLeast(0) / 1000.0 } ?: 0.0)
+            for (batch in own.chunked(4)) kotlinx.coroutines.coroutineScope {
+                batch.map { pending -> launch { transferAsset(pending) } }.forEach { it.join() }
             }
         }
         observer.record("content_queue", seconds = oldestAge, depth = queueDepth)
@@ -315,8 +392,84 @@ class RemoteContentUploaderImpl(
     }
 
 
-    private fun failureStatus(pending: PendingUpload): UploadStatus.Failed? = if (pending.failureReason.isEmpty()) null else
-        UploadStatus.Failed(UploadFailure.entries.firstOrNull { it.name == pending.failureReason } ?: UploadFailure.RETRIES_EXHAUSTED)
+    /**
+     * PUTs the ciphertext unless an earlier attempt already had it accepted, then finalizes. A 409 on
+     * the PUT means the service already holds accepted bytes for the variant, so finalize decides;
+     * finalize is idempotent, so a variant finalized before a crash completes here. A finalize that
+     * finds the staged bytes missing or different clears `uploaded` so the next attempt PUTs again.
+     */
+    // Transport adapters may throw platform-specific failures; cancellation is handled first.
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun transferAsset(pending: PendingAssetUpload) {
+        observer.measure("content_processing", pending.bytes.size.toLong()) {
+            val key = assetKey(pending.assetId, pending.variant)
+            val capability = pending.upload ?: return@measure recordAssetFailure(pending, UploadFailure.INVALID_CONTENT)
+            session?.requireOperationOwner()
+            setAssetStatus(key, UploadStatus.Uploading)
+            var row = pending
+            try {
+                kotlinx.coroutines.withTimeout(30_000) {
+                    if (!row.uploaded) {
+                        try {
+                            client.putAsset(capability, row.bytes)
+                        } catch (conflict: io.ktor.client.plugins.ClientRequestException) {
+                            if (conflict.response.status.value != 409) throw conflict
+                        }
+                        session?.requireOperationOwner()
+                        row = row.copy(uploaded = true)
+                        assetStore.savePending(row)
+                    }
+                    client.finalizeAsset(row.assetId, row.variant, row.sha256)
+                }
+                session?.requireOperationOwner()
+                assetStore.deletePending(row.assetId, row.variant)
+                setAssetStatus(key, UploadStatus.Completed)
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                recordAssetFailure(row, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (failure: RpcResponseException) {
+                val expired = capability.expiresAtMillis > 0 && Clock.System.now().toEpochMilliseconds() >= capability.expiresAtMillis
+                when (failure.code) {
+                    Codes.FAILED_PRECONDITION, Codes.INVALID_ARGUMENT ->
+                        if (expired) recordAssetFailure(row, UploadFailure.AUTHORIZATION_REJECTED)
+                        else recordAssetFailure(row.copy(uploaded = false), null)
+                    Codes.NOT_FOUND, Codes.PERMISSION_DENIED, Codes.UNAUTHENTICATED -> recordAssetFailure(row, UploadFailure.AUTHORIZATION_REJECTED)
+                    else -> recordAssetFailure(row, null)
+                }
+            } catch (_: IllegalArgumentException) {
+                recordAssetFailure(row, UploadFailure.INVALID_CONTENT)
+            } catch (failure: io.ktor.client.plugins.ClientRequestException) {
+                val permanent = when (failure.response.status.value) {
+                    401, 403 -> UploadFailure.AUTHORIZATION_REJECTED
+                    400, 408, 429 -> null // 400: a short or interrupted body; nothing was staged
+                    else -> UploadFailure.PERMANENT_REJECTION
+                }
+                recordAssetFailure(row, permanent)
+            } catch (_: Exception) {
+                recordAssetFailure(row, null)
+            }
+        }
+    }
+
+    private suspend fun recordAssetFailure(pending: PendingAssetUpload, permanent: UploadFailure?) {
+        session?.requireOperationOwner()
+        socialTelemetry.event("remote_content", "retry", "retry")
+        val attempts = (pending.attempts + 1).coerceAtMost(MAX_ATTEMPTS)
+        val reason = permanent ?: UploadFailure.RETRIES_EXHAUSTED.takeIf { attempts >= MAX_ATTEMPTS }
+        assetStore.savePending(pending.copy(attempts = attempts, failureReason = reason?.name ?: ""))
+        setAssetStatus(assetKey(pending.assetId, pending.variant), reason?.let { UploadStatus.Failed(it) } ?: UploadStatus.Queued)
+    }
+
+    private suspend fun setAssetStatus(key: String, status: UploadStatus) = stateMutex.withLock {
+        assetUploads.update { map -> map[key]?.let { (map + (key to it.copy(status = status))).bounded() } ?: map }
+    }
+
+    private fun failureStatus(pending: PendingUpload): UploadStatus.Failed? = failureStatus(pending.failureReason)
+
+    private fun failureStatus(reason: String): UploadStatus.Failed? = if (reason.isEmpty()) null else
+        UploadStatus.Failed(UploadFailure.entries.firstOrNull { it.name == reason } ?: UploadFailure.RETRIES_EXHAUSTED)
 
     private suspend fun recordFailure(pending: PendingUpload, permanent: UploadFailure?) {
         session?.requireOperationOwner()
@@ -330,6 +483,10 @@ class RemoteContentUploaderImpl(
     private suspend fun setStatus(key: List<Byte>, status: UploadStatus) = stateMutex.withLock {
         uploads.update { map -> map[key]?.let { (map + (key to it.copy(status = status))).entries.toList().takeLast(1024).associate { it.toPair() } } ?: map }
     }
+
+    private fun assetKey(assetId: String, variant: String) = "$assetId/$variant"
+
+    private fun <K, V> Map<K, V>.bounded(): Map<K, V> = entries.toList().takeLast(1024).associate { it.toPair() }
 
     private companion object {
         const val MAX_ATTEMPTS = 8L

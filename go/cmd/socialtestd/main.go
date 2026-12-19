@@ -1,6 +1,11 @@
 // Command socialtestd boots a Lockers host with the registered Social extensions for large tests
 // (for example KMP JVM tests that launch it as a subprocess). It prints "READY <addr>" on stdout
 // once the public listener is accepting connections and shuts down cleanly on SIGTERM/SIGINT.
+//
+// -content-store=filesystem|s3 adds remote content (legacy CreateContent and RemoteAssets) under the
+// "avatar" class: -content-upload=local|presigned picks the upload capability, -content-s3-fake
+// runs gofakes3 in-process for s3, and -content-cdn-base-url delivers finalized objects from an
+// unsigned CDN base URL in front of the store.
 package main
 
 import (
@@ -41,12 +46,33 @@ type options struct {
 	smsSink bool
 	// passkeyRPID / passkeyOrigins configure passkeys (default localhost / https://localhost).
 	passkeyRPID, passkeyOrigins string
-	getenv                      func(string) string
+	// content selects the remote-content adapters; an empty store leaves content off.
+	content contentOptions
+	getenv  func(string) string
 }
 
-// register lists the Social extensions this binary serves, plus the test-only fakes they need.
-// The returned cleanup releases the fakes.
-func register(o options) ([]lockers.Extension, func(), error) {
+// register lists the Social extensions this binary serves at publicBase, plus the test-only fakes
+// they need. The returned cleanup releases the fakes.
+func register(ctx context.Context, o options, publicBase string) ([]lockers.Extension, func(), error) {
+	var exts []lockers.Extension
+	contentCleanup := func() {}
+	if o.content.store != "" {
+		ext, stop, err := newContent(ctx, o.content, publicBase)
+		if err != nil {
+			return nil, contentCleanup, err
+		}
+		exts, contentCleanup = append(exts, ext), stop
+	}
+	loginExts, loginCleanup, err := registerLogin(o)
+	if err != nil {
+		contentCleanup()
+		return nil, func() {}, err
+	}
+	return append(exts, loginExts...), func() { loginCleanup(); contentCleanup() }, nil
+}
+
+// registerLogin returns login.v2 and its fakes when -login is set.
+func registerLogin(o options) ([]lockers.Extension, func(), error) {
 	var exts []lockers.Extension
 	cleanup := func() {}
 	if !o.login {
@@ -187,11 +213,22 @@ func runWith(ctx context.Context, args []string, stdout io.Writer, getenv func(s
 	fs.BoolVar(&o.smsSink, "sms-sink", envBool(getenv, "SOCIALTESTD_SMS_SINK"), "deliver phone codes to an in-memory sink")
 	fs.StringVar(&o.passkeyRPID, "passkey-rp-id", "localhost", "passkey relying party id")
 	fs.StringVar(&o.passkeyOrigins, "passkey-origins", "https://localhost", "comma-separated allowed passkey origins")
+	fs.StringVar(&o.content.store, "content-store", getenv("SOCIALTESTD_CONTENT_STORE"), "serve remote content on this store: filesystem or s3 (empty: off)")
+	fs.StringVar(&o.content.dir, "content-dir", "", "filesystem content root (default: a temporary directory removed on exit)")
+	fs.BoolVar(&o.content.s3Fake, "content-s3-fake", envBool(getenv, "SOCIALTESTD_CONTENT_S3_FAKE"), "run an in-process S3-compatible fake (gofakes3) for -content-store=s3")
+	fs.StringVar(&o.content.s3FakeAddr, "content-s3-fake-addr", "127.0.0.1:0", "listen address of the fake S3")
+	fs.StringVar(&o.content.upload, "content-upload", "local", "upload capability: local (service PUT) or presigned (direct to S3)")
+	fs.StringVar(&o.content.cdnBaseURL, "content-cdn-base-url", "", "deliver finalized content from this unsigned CDN base URL (by object key)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	exts, cleanup, err := register(o)
+	pub, err := net.Listen("tcp", *addr)
 	if err != nil {
+		return err
+	}
+	exts, cleanup, err := register(ctx, o, "http://"+pub.Addr().String())
+	if err != nil {
+		pub.Close()
 		return err
 	}
 	defer cleanup()
@@ -202,19 +239,17 @@ func runWith(ctx context.Context, args []string, stdout io.Writer, getenv func(s
 	}
 	host, err := lockers.New(cfg)
 	if err != nil {
+		pub.Close()
 		return err
 	}
 	for _, e := range exts {
 		if err := host.Register(e); err != nil {
+			pub.Close()
 			return err
 		}
 	}
 	if err := host.Open(ctx); err != nil {
-		return err
-	}
-	pub, err := net.Listen("tcp", *addr)
-	if err != nil {
-		_ = host.Shutdown(context.Background())
+		pub.Close()
 		return err
 	}
 	servers := []*http.Server{{Handler: host.Handler()}}

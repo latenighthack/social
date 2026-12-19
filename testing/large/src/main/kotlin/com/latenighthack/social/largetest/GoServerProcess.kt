@@ -12,7 +12,13 @@ import java.util.concurrent.TimeUnit
  * System properties (set by Gradle): `social.repoRoot`, `social.go.buildDir`; optional
  * `social.go.modfile` (a go.mod copy to pass as `-modfile` when the `replace` does not resolve).
  */
-class GoServerProcess private constructor(private val process: Process, val hostPort: String, val sqliteFile: File?) {
+class GoServerProcess private constructor(
+    private val process: Process,
+    val hostPort: String,
+    val sqliteFile: File?,
+    /** The extra flags it was started with, reused by a restart. */
+    val args: List<String>,
+) {
     fun stop() {
         if (!process.isAlive) return
         process.destroy() // SIGTERM: socialtestd shuts down cleanly
@@ -77,7 +83,7 @@ class GoServerProcess private constructor(private val process: Process, val host
                 process.destroyForcibly()
                 throw IllegalStateException("socialtestd did not report READY within 30s (log: $log)", failure)
             }
-            return GoServerProcess(process, hostPort, db)
+            return GoServerProcess(process, hostPort, db, args)
         }
     }
 }

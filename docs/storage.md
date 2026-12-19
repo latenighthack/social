@@ -11,6 +11,10 @@ Rooms keeps creates that haven't reached the server in `RoomsStorage.definitions
 includes them in its definitions; a host whose configuration already ships must instead wrap it in
 `RoomsStorage.upgrade(previousConfiguration)`, which adds one version that creates the store
 (adding definitions at an unchanged version fails to open existing databases).
+Remote content's RemoteAssets upload queue and the avatars store follow the same rule: a new host
+includes `RemoteContentStorage.definitions` and `AvatarsStorage.definitions`; a shipped host wraps its
+configuration in `RemoteContentStorage.upgrade` (adds only the asset queue to the legacy one) and
+`AvatarsStorage.upgrade`.
 Open the database before preparing/starting managers. Each group also has a
 configured in-memory test factory. Key/value stores keep their independent API.
 

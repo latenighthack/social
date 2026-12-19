@@ -34,9 +34,28 @@ message Profile {
       string value = 1;
     }
 
-    // The profile's avatar photo, carried as the URL the uploaded bytes are served from.
+    // The profile's avatar photo. Legacy clients carry the plaintext URL in download_url. An
+    // encrypted avatar instead names a RemoteAssets asset: each variant was encrypted on device
+    // with its own random AES-256-GCM key (AAD binds asset id, variant and revision) and uploaded
+    // as ciphertext. The keys travel only here. Replacing the photo publishes a new asset with a
+    // higher revision; copies already disclosed cannot be recalled.
     message Avatar {
       string download_url = 1;
+      // Opaque RemoteAssets asset id holding this revision's variants.
+      string asset_id = 2;
+      int64 revision = 3;
+      repeated EncryptedVariant variants = 4;
+
+      message EncryptedVariant {
+        // RemoteAssets variant label, for example original or thumb.
+        string variant = 1;
+        // 32-byte AES-256-GCM content key of this variant.
+        bytes content_key = 2;
+        // SHA-256 of the uploaded ciphertext.
+        bytes sha256 = 3;
+        // MIME type of the decrypted image.
+        string mime_type = 4;
+      }
     }
   }
 }
@@ -54,4 +73,12 @@ message ProfileSource {
 message LocalProfile {
   ProfileId profile_id = 1;
   Profile profile = 2;
+}
+
+// Device-local record of an encrypted avatar revision whose variants are still uploading. It is
+// published as the profile's avatar disclosure once every variant is finalized, surviving restarts.
+// Keyed by profile id; a newer revision replaces an unpublished older one.
+message LocalPendingAvatar {
+  ProfileId profile_id = 1;
+  Profile.DisclosurePayload.Avatar avatar = 2;
 }

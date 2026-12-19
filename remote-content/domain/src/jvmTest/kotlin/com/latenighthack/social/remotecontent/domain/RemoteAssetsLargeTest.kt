@@ -1,0 +1,202 @@
+package com.latenighthack.social.remotecontent.domain
+
+import com.latenighthack.ktbuf.net.RpcClient
+import com.latenighthack.ktbuf.net.RpcResponseException
+import com.latenighthack.ktbuf.proto.Codes
+import com.latenighthack.ktstore.Database
+import com.latenighthack.social.largetest.ContentAdapter
+import com.latenighthack.social.largetest.ContentFixture
+import com.latenighthack.social.largetest.runContentServerTest
+import com.latenighthack.social.remotecontent.v1.UploadCapability
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.ClientRequestException
+import io.ktor.client.request.header
+import io.ktor.client.request.request
+import io.ktor.client.request.setBody
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.content.OutgoingContent
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
+import java.security.MessageDigest
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * S3 content large tests: the KMP RemoteAssets client and durable uploader against socialtestd on
+ * each content adapter (filesystem, S3-compatible with presigned upload, S3 behind a CDN base URL),
+ * plus the legacy CreateContent flow an old client uses. Go only: skipped under `jvmTest`.
+ */
+@RunWith(Parameterized::class)
+class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
+    companion object {
+        @JvmStatic
+        @Parameterized.Parameters(name = "{0}")
+        fun adapters() = ContentAdapter.entries.toList()
+    }
+
+    private class Client(rpc: RpcClient) {
+        val http = HttpClient(CIO)
+        val content = RemoteContentClientImpl(rpc, http)
+    }
+
+    private fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+
+    private fun database(name: String): Database = RemoteContentStorage.inMemory("$name-${kotlin.random.Random.nextLong()}")
+
+    private suspend fun awaitUntil(condition: suspend () -> Boolean) =
+        withContext(Dispatchers.Default) { withTimeout(30_000) { while (!condition()) delay(20) } }
+
+    private suspend fun RemoteContentUploader.finalized(assetId: String, variant: String) =
+        awaitUntil { watchAssetUpload(assetId, variant).first()?.status == UploadStatus.Completed }
+
+    /** Resolves and downloads a finalized variant; checks the CDN served it when there is one. */
+    private suspend fun fetch(client: RemoteContentClient, fixture: ContentFixture, assetId: String, variant: String): ByteArray {
+        val before = fixture.cdnRequests
+        val resolved = client.resolveAsset(assetId, variant)
+        val bytes = client.download(resolved.url).bytes
+        if (adapter == ContentAdapter.CDN) assertTrue(fixture.cdnRequests > before, "the download did not go through the CDN")
+        assertContentEquals(sha256(bytes), resolved.sha256)
+        return bytes
+    }
+
+    @Test(timeout = 90_000)
+    fun `an old client's CreateContent upload and download still work`() = runContentServerTest(adapter) { server, _ ->
+        val client = Client(server.rpcClient)
+        val bytes = ByteArray(4096) { (it * 7).toByte() }
+        val created = client.content.upload(bytes, "image/png")
+        assertTrue(created.downloadUrl.startsWith("http"), created.downloadUrl)
+        val downloaded = client.content.download(created.downloadUrl)
+        assertContentEquals(bytes, downloaded.bytes)
+        assertEquals("image/png", downloaded.mimeType)
+
+        // The durable legacy queue is unchanged too.
+        val db = database("legacy").also { it.open() }
+        val uploader = RemoteContentUploaderImpl(client.content, db, retryIntervalMillis = 100)
+        try {
+            uploader.prepare(); uploader.start()
+            val upload = uploader.enqueue(byteArrayOf(1, 2, 3), "image/jpeg")
+            awaitUntil { uploader.watchUpload(upload.contentId).first()?.status == UploadStatus.Completed }
+            assertContentEquals(byteArrayOf(1, 2, 3), client.content.download(upload.downloadUrl).bytes)
+        } finally { uploader.stopAndJoin(); db.close(); client.http.close() }
+    }
+
+    @Test(timeout = 90_000)
+    fun `reserve, upload, finalize and resolve, then a duplicate finalize succeeds and an overwrite after finalize is rejected`() =
+        runContentServerTest(adapter) { server, fixture ->
+            val client = Client(server.rpcClient)
+            val db = database("assets").also { it.open() }
+            var uploader = RemoteContentUploaderImpl(client.content, db, retryIntervalMillis = 100)
+            try {
+                uploader.prepare(); uploader.start()
+                val ciphertext = ByteArray(10_000) { (it * 31).toByte() }
+                val digest = sha256(ciphertext)
+                val original = client.content.reserveAsset("avatar", "original", ciphertext.size.toLong())
+                // A second variant of the same asset.
+                val thumb = client.content.reserveAsset("avatar", "thumb", 3, original.assetId)
+                assertEquals(original.assetId, thumb.assetId)
+                // Not resolvable while pending.
+                assertEquals(Codes.NOT_FOUND, kotlin.runCatching { client.content.resolveAsset(original.assetId, "original") }
+                    .exceptionOrNull().let { (it as RpcResponseException).code })
+
+                uploader.enqueueAsset(original, ciphertext, digest)
+                uploader.enqueueAsset(thumb, byteArrayOf(1, 2, 3), sha256(byteArrayOf(1, 2, 3)))
+                uploader.finalized(original.assetId, "original")
+                uploader.finalized(thumb.assetId, "thumb")
+                assertContentEquals(ciphertext, fetch(client.content, fixture, original.assetId, "original"))
+                assertContentEquals(byteArrayOf(1, 2, 3), fetch(client.content, fixture, thumb.assetId, "thumb"))
+                assertTrue(PendingAssetUploadStore(db).pages().first().isEmpty())
+
+                // Duplicate finalize: explicitly, and as a restarted uploader replaying a variant it had
+                // already finalized (its row survived a crash after finalize).
+                assertContentEquals(digest, client.content.finalizeAsset(original.assetId, "original", digest).sha256)
+                uploader.stopAndJoin()
+                PendingAssetUploadStore(db).savePending(com.latenighthack.social.remotecontent.v1.PendingAssetUpload {
+                    assetId = original.assetId; variant = "original"; upload = original.upload; bytes = ciphertext; sha256 = digest
+                })
+                uploader = RemoteContentUploaderImpl(client.content, db, retryIntervalMillis = 100)
+                uploader.prepare(); uploader.start()
+                uploader.finalized(original.assetId, "original")
+                assertTrue(PendingAssetUploadStore(db).pages().first().isEmpty())
+
+                // Overwrite after finalize: the capability is still unexpired, but the accepted bytes
+                // never change. The service refuses the PUT outright; a presigned PUT can only reach
+                // staging, and finalizing other bytes is refused.
+                val other = ByteArray(ciphertext.size) { 0x55 }
+                val put = kotlin.runCatching { client.content.putAsset(original.upload!!, other) }
+                if (adapter == ContentAdapter.FILESYSTEM) {
+                    assertEquals(409, (put.exceptionOrNull() as ClientRequestException).response.status.value)
+                }
+                val refinalize = kotlin.runCatching { client.content.finalizeAsset(original.assetId, "original", sha256(other)) }
+                assertEquals(Codes.FAILED_PRECONDITION, (refinalize.exceptionOrNull() as RpcResponseException).code)
+                assertContentEquals(ciphertext, fetch(client.content, fixture, original.assetId, "original"))
+            } finally { uploader.stopAndJoin(); db.close(); client.http.close() }
+        }
+
+    /** Sends half the body, then hangs until cancelled, as a process killed mid-PUT would. */
+    private class KilledMidPut(private val real: RemoteContentClient, private val http: HttpClient) : RemoteContentClient by real {
+        val halfSent = CompletableDeferred<Unit>()
+
+        override suspend fun putAsset(upload: UploadCapability, bytes: ByteArray) {
+            http.request(upload.url) {
+                method = HttpMethod.parse(upload.method)
+                upload.headers.filterNot { it.name.equals(HttpHeaders.Host, true) || it.name.equals(HttpHeaders.ContentLength, true) }
+                    .forEach { header(it.name, it.value) }
+                setBody(object : OutgoingContent.WriteChannelContent() {
+                    override val contentLength = bytes.size.toLong()
+                    override suspend fun writeTo(channel: ByteWriteChannel) {
+                        channel.writeFully(bytes.copyOf(bytes.size / 2))
+                        channel.flush()
+                        halfSent.complete(Unit)
+                        awaitCancellation()
+                    }
+                })
+            }
+        }
+    }
+
+    @Test(timeout = 90_000)
+    fun `an upload killed mid-PUT resumes after a restart and finalizes`() = runContentServerTest(adapter) { server, fixture ->
+        val client = Client(server.rpcClient)
+        val db = database("interrupted").also { it.open() }
+        val killed = KilledMidPut(client.content, client.http)
+        val first = RemoteContentUploaderImpl(killed, db, retryIntervalMillis = 100)
+        try {
+            first.prepare(); first.start()
+            val ciphertext = ByteArray(256 * 1024) { (it % 251).toByte() }
+            val reservation = client.content.reserveAsset("avatar", "original", ciphertext.size.toLong())
+            first.enqueueAsset(reservation, ciphertext, sha256(ciphertext))
+            withContext(Dispatchers.Default) { withTimeout(30_000) { killed.halfSent.await() } }
+            first.stopAndJoin() // the process dies with the PUT half sent
+
+            val row = PendingAssetUploadStore(db).getPending(reservation.assetId, "original")
+            assertNotNull(row, "the queued upload did not survive")
+            assertFalse(row.uploaded)
+            assertEquals(Codes.NOT_FOUND, (kotlin.runCatching { client.content.resolveAsset(reservation.assetId, "original") }
+                .exceptionOrNull() as RpcResponseException).code)
+
+            val restarted = RemoteContentUploaderImpl(client.content, db, retryIntervalMillis = 100)
+            try {
+                restarted.prepare(); restarted.start()
+                restarted.finalized(reservation.assetId, "original")
+                assertNull(PendingAssetUploadStore(db).getPending(reservation.assetId, "original"))
+                assertContentEquals(ciphertext, fetch(client.content, fixture, reservation.assetId, "original"))
+            } finally { restarted.stopAndJoin() }
+        } finally { first.stopAndJoin(); db.close(); client.http.close() }
+    }
+}
