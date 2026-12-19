@@ -120,8 +120,12 @@ func (s *service) methodWhere(ctx context.Context, tx host.Tx, where string, arg
 	return m, err
 }
 
-func (s *service) methodBySubject(ctx context.Context, tx host.Tx, kind loginv2.MethodKind, subject []byte) (*methodRow, error) {
-	return s.methodWhere(ctx, tx, `kind = ? AND subject = ?`+s.forUpdate(), int64(kind), subject)
+func (s *service) methodBySubject(ctx context.Context, tx host.Tx, kind loginv2.MethodKind, subject []byte, lock bool) (*methodRow, error) {
+	suffix := ""
+	if lock {
+		suffix = s.forUpdate()
+	}
+	return s.methodWhere(ctx, tx, `kind = ? AND subject = ?`+suffix, int64(kind), subject)
 }
 
 func (s *service) methodByID(ctx context.Context, tx host.Tx, id []byte) (*methodRow, error) {

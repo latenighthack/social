@@ -49,7 +49,7 @@ func (s *service) keyVersion() int64 { return int64(s.cfg.IdentifierKeyVersion) 
 // findMethod looks up the method bound to (kind, id) under the current and then previous keys,
 // re-keying a hit under an old key to the current one. Nil when unbound.
 func (s *service) findMethod(ctx context.Context, tx host.Tx, kind loginv2.MethodKind, id []byte) (*methodRow, error) {
-	m, err := s.methodBySubject(ctx, tx, kind, s.subject(kind, id))
+	m, err := s.methodBySubject(ctx, tx, kind, s.subject(kind, id), true)
 	if err != nil || m != nil {
 		return m, err
 	}
@@ -59,7 +59,7 @@ func (s *service) findMethod(ctx context.Context, tx host.Tx, kind loginv2.Metho
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(versions)))
 	for _, v := range versions {
-		m, err := s.methodBySubject(ctx, tx, kind, subjectHMAC(s.cfg.PreviousIdentifierKeys[v], kind, id))
+		m, err := s.methodBySubject(ctx, tx, kind, subjectHMAC(s.cfg.PreviousIdentifierKeys[v], kind, id), true)
 		if err != nil {
 			return nil, err
 		}

@@ -222,8 +222,8 @@ func TestPhoneReassignmentRace(t *testing.T) {
 		go func() { defer wg.Done(); results[i] = h.createWithPlatform(newAcct(t), tickets[i]).Result }()
 	}
 	wg.Wait()
-	// Each successful redemption moves the number; the database keeps exactly one binding.
-	if countResults(results, rOK)+countResults(results, rBound) != len(tickets) || countResults(results, rOK) == 0 {
+	// Each verified redemption moves the number; none is refused, and exactly one binding remains.
+	if countResults(results, rOK) != len(tickets) {
 		t.Fatalf("results %v", results)
 	}
 	var n int
