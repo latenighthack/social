@@ -18,5 +18,23 @@ cd go && go test -race ./... && go vet ./...
   `common/domain`). `kotlin_*.json` come from Kotlin, `go_*.json` from Go; both sides verify all four.
   Regenerate with `SOCIAL_WRITE_FIXTURES=1` (Kotlin: `./gradlew :social-common-domain:jvmTest`,
   then Go: `cd go && go test ./internal/signing`); normal runs only read them.
-- `socialtest` has the fake OIDC issuer, SMS sink and ktbuf unary client; `cmd/socialtestd` boots the
-  host with the extensions listed in `register()` and prints `READY <addr>`.
+- `socialtest` has the fake OIDC issuer, SMS sink, software WebAuthn authenticator and ktbuf unary
+  client; `cmd/socialtestd` boots the host with the extensions listed in `register()` and prints
+  `READY <addr>`.
+
+## Login (login.v2)
+
+`internal/login` implements `docs/go/login-v2.md` (the contract) as the `login` extension, with
+providers in `internal/login/{oidc,phone,passkey}`. `login.ConfigFromEnv` reads `LOGIN_*` variables;
+outside development mode it refuses to start without an audience, a 32-byte `LOGIN_IDENTIFIER_KEY`
+and at least one provider.
+
+`socialtestd -login` serves it in development mode (or `SOCIALTESTD_LOGIN=1`). `-fake-oidc` wires
+fake Apple and Google issuers, minted at `POST /socialtest/oidc/{apple,google}/token` with
+`{"sub","nonce"}` (the raw server nonce; Apple's is hashed for you). `-sms-sink` keeps codes in
+memory, read at `GET /socialtest/sms/last?to=<e164>`. Passkeys default to RP ID `localhost` and
+origin `https://localhost` (`-passkey-rp-id`, `-passkey-origins`).
+
+Login tests run on memory, a SQLite file and PostgreSQL. PostgreSQL uses `LOGIN_TEST_PG_URL`, or an
+ephemeral server from `initdb`/`postgres` on `PATH` (or `/opt/homebrew/bin`), and is skipped if
+neither is available.

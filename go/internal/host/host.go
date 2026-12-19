@@ -18,6 +18,7 @@ type (
 	Metrics       = lockers.Metrics
 	LockersDomain = lockers.LockersDomain
 	HostDeps      = lockers.HostDeps
+	SQLTx         = lockers.SQLTx
 )
 
 const (

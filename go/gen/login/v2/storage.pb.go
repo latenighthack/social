@@ -150,17 +150,21 @@ type MethodRecord struct {
 	// Indexed; foreign key to AccountRecord.
 	AccountId []byte     `protobuf:"bytes,2,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
 	Kind      MethodKind `protobuf:"varint,3,opt,name=kind,proto3,enum=com.latenighthack.social.login.v2.MethodKind" json:"kind,omitempty"`
-	// APPLE / GOOGLE: the verified `sub` (UTF-8). PHONE: the E.164 number (UTF-8). PASSKEY: the
-	// credential raw id. Never returned to clients, never logged, never used as a mail locator.
+	// The keyed identifier HMAC-SHA256(identifier key, PAE("social/login/v2/subject", i64(kind), id))
+	// where id is the verified `sub` (APPLE / GOOGLE), the E.164 number (PHONE) or the credential raw
+	// id (PASSKEY). The plaintext identifier is never stored. Never returned, never logged.
 	Subject []byte `protobuf:"bytes,4,opt,name=subject,proto3" json:"subject,omitempty"`
 	// MethodInfo.label (already redacted).
 	Label            string `protobuf:"bytes,5,opt,name=label,proto3" json:"label,omitempty"`
 	CreatedAtMillis  int64  `protobuf:"varint,6,opt,name=created_at_millis,json=createdAtMillis,proto3" json:"created_at_millis,omitempty"`
 	LastUsedAtMillis int64  `protobuf:"varint,7,opt,name=last_used_at_millis,json=lastUsedAtMillis,proto3" json:"last_used_at_millis,omitempty"`
 	// PASSKEY only.
-	Passkey       *PasskeyCredentialRecord `protobuf:"bytes,8,opt,name=passkey,proto3" json:"passkey,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Passkey *PasskeyCredentialRecord `protobuf:"bytes,8,opt,name=passkey,proto3" json:"passkey,omitempty"`
+	// Version of the identifier key `subject` was computed under. Lookups try the current key, then
+	// previous keys, and re-key a row found under an old key.
+	SubjectKeyVersion int32 `protobuf:"varint,9,opt,name=subject_key_version,json=subjectKeyVersion,proto3" json:"subject_key_version,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *MethodRecord) Reset() {
@@ -249,6 +253,13 @@ func (x *MethodRecord) GetPasskey() *PasskeyCredentialRecord {
 	return nil
 }
 
+func (x *MethodRecord) GetSubjectKeyVersion() int32 {
+	if x != nil {
+		return x.SubjectKeyVersion
+	}
+	return 0
+}
+
 // A verified WebAuthn credential. Public data only.
 type PasskeyCredentialRecord struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
@@ -260,9 +271,7 @@ type PasskeyCredentialRecord struct {
 	// Last seen signature counter. 0 for most synced passkeys.
 	SignCount int64 `protobuf:"varint,5,opt,name=sign_count,json=signCount,proto3" json:"sign_count,omitempty"`
 	// The random WebAuthn user.id issued for this credential's registration (never the account id).
-	UserHandle []byte `protobuf:"bytes,6,opt,name=user_handle,json=userHandle,proto3" json:"user_handle,omitempty"`
-	// Random 32-byte PRF input (PasskeyInfo.prf_salt). Not secret.
-	PrfSalt        []byte   `protobuf:"bytes,7,opt,name=prf_salt,json=prfSalt,proto3" json:"prf_salt,omitempty"`
+	UserHandle     []byte   `protobuf:"bytes,6,opt,name=user_handle,json=userHandle,proto3" json:"user_handle,omitempty"`
 	BackupEligible bool     `protobuf:"varint,8,opt,name=backup_eligible,json=backupEligible,proto3" json:"backup_eligible,omitempty"`
 	BackupState    bool     `protobuf:"varint,9,opt,name=backup_state,json=backupState,proto3" json:"backup_state,omitempty"`
 	Transports     []string `protobuf:"bytes,10,rep,name=transports,proto3" json:"transports,omitempty"`
@@ -338,13 +347,6 @@ func (x *PasskeyCredentialRecord) GetSignCount() int64 {
 func (x *PasskeyCredentialRecord) GetUserHandle() []byte {
 	if x != nil {
 		return x.UserHandle
-	}
-	return nil
-}
-
-func (x *PasskeyCredentialRecord) GetPrfSalt() []byte {
-	if x != nil {
-		return x.PrfSalt
 	}
 	return nil
 }
@@ -501,11 +503,13 @@ func (x *NonceRecord) GetExpiryMillis() int64 {
 	return 0
 }
 
-// A pending phone challenge, keyed by the E.164 number (one live challenge per number; a new
-// start replaces the code but not the send counters).
+// A pending phone challenge, keyed by the number's keyed identifier (one live challenge per number;
+// a new start replaces the code but not the send counters). The row outlives a used or expired code
+// until the send window ends, so the counters survive.
 type PhoneChallengeRecord struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	PhoneE164 string                 `protobuf:"bytes,1,opt,name=phone_e164,json=phoneE164,proto3" json:"phone_e164,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// HMAC-SHA256(current identifier key, PAE("social/login/v2/subject", i64(METHOD_KIND_PHONE), e164)).
+	PhoneHash []byte `protobuf:"bytes,9,opt,name=phone_hash,json=phoneHash,proto3" json:"phone_hash,omitempty"`
 	// HMAC-SHA256(salt, code). The code itself is never stored.
 	CodeHash          []byte `protobuf:"bytes,2,opt,name=code_hash,json=codeHash,proto3" json:"code_hash,omitempty"`
 	Salt              []byte `protobuf:"bytes,3,opt,name=salt,proto3" json:"salt,omitempty"`
@@ -549,11 +553,11 @@ func (*PhoneChallengeRecord) Descriptor() ([]byte, []int) {
 	return file_login_v2_storage_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *PhoneChallengeRecord) GetPhoneE164() string {
+func (x *PhoneChallengeRecord) GetPhoneHash() []byte {
 	if x != nil {
-		return x.PhoneE164
+		return x.PhoneHash
 	}
-	return ""
+	return nil
 }
 
 func (x *PhoneChallengeRecord) GetCodeHash() []byte {
@@ -612,7 +616,8 @@ type BindTicketRecord struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	TicketHash []byte                 `protobuf:"bytes,1,opt,name=ticket_hash,json=ticketHash,proto3" json:"ticket_hash,omitempty"`
 	Kind       MethodKind             `protobuf:"varint,2,opt,name=kind,proto3,enum=com.latenighthack.social.login.v2.MethodKind" json:"kind,omitempty"`
-	Subject    []byte                 `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
+	// The keyed identifier (MethodRecord.subject) under subject_key_version.
+	Subject []byte `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
 	// Pre-assigned MethodRecord.method_id for the binding this ticket creates.
 	MethodId []byte `protobuf:"bytes,4,opt,name=method_id,json=methodId,proto3" json:"method_id,omitempty"`
 	Label    string `protobuf:"bytes,5,opt,name=label,proto3" json:"label,omitempty"`
@@ -623,8 +628,11 @@ type BindTicketRecord struct {
 	ConsumedByAccountId []byte      `protobuf:"bytes,8,opt,name=consumed_by_account_id,json=consumedByAccountId,proto3" json:"consumed_by_account_id,omitempty"`
 	ConsumedResult      LoginResult `protobuf:"varint,9,opt,name=consumed_result,json=consumedResult,proto3,enum=com.latenighthack.social.login.v2.LoginResult" json:"consumed_result,omitempty"`
 	ConsumedAtMillis    int64       `protobuf:"varint,10,opt,name=consumed_at_millis,json=consumedAtMillis,proto3" json:"consumed_at_millis,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The MethodInfo returned with a recorded OK, replayed to a retry by the same account.
+	ConsumedMethod    *MethodInfo `protobuf:"bytes,11,opt,name=consumed_method,json=consumedMethod,proto3" json:"consumed_method,omitempty"`
+	SubjectKeyVersion int32       `protobuf:"varint,12,opt,name=subject_key_version,json=subjectKeyVersion,proto3" json:"subject_key_version,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *BindTicketRecord) Reset() {
@@ -727,6 +735,20 @@ func (x *BindTicketRecord) GetConsumedAtMillis() int64 {
 	return 0
 }
 
+func (x *BindTicketRecord) GetConsumedMethod() *MethodInfo {
+	if x != nil {
+		return x.ConsumedMethod
+	}
+	return nil
+}
+
+func (x *BindTicketRecord) GetSubjectKeyVersion() int32 {
+	if x != nil {
+		return x.SubjectKeyVersion
+	}
+	return 0
+}
+
 // A pending WebAuthn ceremony. Keyed by SHA-256(ceremony_id). Single-use: deleted on the first
 // Finish, whatever its outcome.
 type PasskeyCeremonyRecord struct {
@@ -737,7 +759,6 @@ type PasskeyCeremonyRecord struct {
 	SessionData []byte `protobuf:"bytes,3,opt,name=session_data,json=sessionData,proto3" json:"session_data,omitempty"`
 	// REGISTRATION only.
 	UserHandle    []byte `protobuf:"bytes,4,opt,name=user_handle,json=userHandle,proto3" json:"user_handle,omitempty"`
-	PrfSalt       []byte `protobuf:"bytes,5,opt,name=prf_salt,json=prfSalt,proto3" json:"prf_salt,omitempty"`
 	DisplayName   string `protobuf:"bytes,6,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
 	ExpiryMillis  int64  `protobuf:"varint,7,opt,name=expiry_millis,json=expiryMillis,proto3" json:"expiry_millis,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -798,13 +819,6 @@ func (x *PasskeyCeremonyRecord) GetSessionData() []byte {
 func (x *PasskeyCeremonyRecord) GetUserHandle() []byte {
 	if x != nil {
 		return x.UserHandle
-	}
-	return nil
-}
-
-func (x *PasskeyCeremonyRecord) GetPrfSalt() []byte {
-	if x != nil {
-		return x.PrfSalt
 	}
 	return nil
 }
@@ -895,7 +909,7 @@ const file_login_v2_storage_proto_rawDesc = "" +
 	"account_id\x18\x01 \x01(\fR\taccountId\x12*\n" +
 	"\x11created_at_millis\x18\x02 \x01(\x03R\x0fcreatedAtMillis\x12*\n" +
 	"\x11updated_at_millis\x18\x03 \x01(\x03R\x0fupdatedAtMillis\x12L\n" +
-	"\akeyring\x18\x04 \x01(\v22.com.latenighthack.social.login.v2.KeyringEnvelopeR\akeyring\"\xee\x02\n" +
+	"\akeyring\x18\x04 \x01(\v22.com.latenighthack.social.login.v2.KeyringEnvelopeR\akeyring\"\x9e\x03\n" +
 	"\fMethodRecord\x12\x1b\n" +
 	"\tmethod_id\x18\x01 \x01(\fR\bmethodId\x12\x1d\n" +
 	"\n" +
@@ -905,7 +919,8 @@ const file_login_v2_storage_proto_rawDesc = "" +
 	"\x05label\x18\x05 \x01(\tR\x05label\x12*\n" +
 	"\x11created_at_millis\x18\x06 \x01(\x03R\x0fcreatedAtMillis\x12-\n" +
 	"\x13last_used_at_millis\x18\a \x01(\x03R\x10lastUsedAtMillis\x12T\n" +
-	"\apasskey\x18\b \x01(\v2:.com.latenighthack.social.login.v2.PasskeyCredentialRecordR\apasskey\"\xe7\x02\n" +
+	"\apasskey\x18\b \x01(\v2:.com.latenighthack.social.login.v2.PasskeyCredentialRecordR\apasskey\x12.\n" +
+	"\x13subject_key_version\x18\t \x01(\x05R\x11subjectKeyVersion\"\xdc\x02\n" +
 	"\x17PasskeyCredentialRecord\x12#\n" +
 	"\rcredential_id\x18\x01 \x01(\fR\fcredentialId\x12\x1d\n" +
 	"\n" +
@@ -915,14 +930,13 @@ const file_login_v2_storage_proto_rawDesc = "" +
 	"\n" +
 	"sign_count\x18\x05 \x01(\x03R\tsignCount\x12\x1f\n" +
 	"\vuser_handle\x18\x06 \x01(\fR\n" +
-	"userHandle\x12\x19\n" +
-	"\bprf_salt\x18\a \x01(\fR\aprfSalt\x12'\n" +
+	"userHandle\x12'\n" +
 	"\x0fbackup_eligible\x18\b \x01(\bR\x0ebackupEligible\x12!\n" +
 	"\fbackup_state\x18\t \x01(\bR\vbackupState\x12\x1e\n" +
 	"\n" +
 	"transports\x18\n" +
 	" \x03(\tR\n" +
-	"transports\"\xd0\x01\n" +
+	"transportsJ\x04\b\a\x10\bR\bprf_salt\"\xd0\x01\n" +
 	"\rWrapperRecord\x12\x1d\n" +
 	"\n" +
 	"account_id\x18\x01 \x01(\fR\taccountId\x12H\n" +
@@ -933,17 +947,18 @@ const file_login_v2_storage_proto_rawDesc = "" +
 	"\n" +
 	"nonce_hash\x18\x01 \x01(\fR\tnonceHash\x12I\n" +
 	"\apurpose\x18\x02 \x01(\x0e2/.com.latenighthack.social.login.v2.NoncePurposeR\apurpose\x12#\n" +
-	"\rexpiry_millis\x18\x03 \x01(\x03R\fexpiryMillis\"\xd3\x02\n" +
+	"\rexpiry_millis\x18\x03 \x01(\x03R\fexpiryMillis\"\xe5\x02\n" +
 	"\x14PhoneChallengeRecord\x12\x1d\n" +
 	"\n" +
-	"phone_e164\x18\x01 \x01(\tR\tphoneE164\x12\x1b\n" +
+	"phone_hash\x18\t \x01(\fR\tphoneHash\x12\x1b\n" +
 	"\tcode_hash\x18\x02 \x01(\fR\bcodeHash\x12\x12\n" +
 	"\x04salt\x18\x03 \x01(\fR\x04salt\x12#\n" +
 	"\rexpiry_millis\x18\x04 \x01(\x03R\fexpiryMillis\x12-\n" +
 	"\x12attempts_remaining\x18\x05 \x01(\x05R\x11attemptsRemaining\x12-\n" +
 	"\x13last_sent_at_millis\x18\x06 \x01(\x03R\x10lastSentAtMillis\x12@\n" +
 	"\x1dsend_window_started_at_millis\x18\a \x01(\x03R\x19sendWindowStartedAtMillis\x12&\n" +
-	"\x0fsends_in_window\x18\b \x01(\x05R\rsendsInWindow\"\xfa\x03\n" +
+	"\x0fsends_in_window\x18\b \x01(\x05R\rsendsInWindowJ\x04\b\x01\x10\x02R\n" +
+	"phone_e164\"\x82\x05\n" +
 	"\x10BindTicketRecord\x12\x1f\n" +
 	"\vticket_hash\x18\x01 \x01(\fR\n" +
 	"ticketHash\x12A\n" +
@@ -956,16 +971,17 @@ const file_login_v2_storage_proto_rawDesc = "" +
 	"\x16consumed_by_account_id\x18\b \x01(\fR\x13consumedByAccountId\x12W\n" +
 	"\x0fconsumed_result\x18\t \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x0econsumedResult\x12,\n" +
 	"\x12consumed_at_millis\x18\n" +
-	" \x01(\x03R\x10consumedAtMillis\"\xa8\x02\n" +
+	" \x01(\x03R\x10consumedAtMillis\x12V\n" +
+	"\x0fconsumed_method\x18\v \x01(\v2-.com.latenighthack.social.login.v2.MethodInfoR\x0econsumedMethod\x12.\n" +
+	"\x13subject_key_version\x18\f \x01(\x05R\x11subjectKeyVersion\"\x9d\x02\n" +
 	"\x15PasskeyCeremonyRecord\x12#\n" +
 	"\rceremony_hash\x18\x01 \x01(\fR\fceremonyHash\x12C\n" +
 	"\x04type\x18\x02 \x01(\x0e2/.com.latenighthack.social.login.v2.CeremonyTypeR\x04type\x12!\n" +
 	"\fsession_data\x18\x03 \x01(\fR\vsessionData\x12\x1f\n" +
 	"\vuser_handle\x18\x04 \x01(\fR\n" +
-	"userHandle\x12\x19\n" +
-	"\bprf_salt\x18\x05 \x01(\fR\aprfSalt\x12!\n" +
+	"userHandle\x12!\n" +
 	"\fdisplay_name\x18\x06 \x01(\tR\vdisplayName\x12#\n" +
-	"\rexpiry_millis\x18\a \x01(\x03R\fexpiryMillis\"x\n" +
+	"\rexpiry_millis\x18\a \x01(\x03R\fexpiryMillisJ\x04\b\x05\x10\x06R\bprf_salt\"x\n" +
 	"\x0fRateLimitRecord\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\fR\x06bucket\x127\n" +
 	"\x18window_started_at_millis\x18\x02 \x01(\x03R\x15windowStartedAtMillis\x12\x14\n" +
@@ -1006,6 +1022,7 @@ var file_login_v2_storage_proto_goTypes = []any{
 	(*RootWrapper)(nil),             // 12: com.latenighthack.social.login.v2.RootWrapper
 	(NoncePurpose)(0),               // 13: com.latenighthack.social.login.v2.NoncePurpose
 	(LoginResult)(0),                // 14: com.latenighthack.social.login.v2.LoginResult
+	(*MethodInfo)(nil),              // 15: com.latenighthack.social.login.v2.MethodInfo
 }
 var file_login_v2_storage_proto_depIdxs = []int32{
 	10, // 0: com.latenighthack.social.login.v2.AccountRecord.keyring:type_name -> com.latenighthack.social.login.v2.KeyringEnvelope
@@ -1016,12 +1033,13 @@ var file_login_v2_storage_proto_depIdxs = []int32{
 	11, // 5: com.latenighthack.social.login.v2.BindTicketRecord.kind:type_name -> com.latenighthack.social.login.v2.MethodKind
 	3,  // 6: com.latenighthack.social.login.v2.BindTicketRecord.passkey:type_name -> com.latenighthack.social.login.v2.PasskeyCredentialRecord
 	14, // 7: com.latenighthack.social.login.v2.BindTicketRecord.consumed_result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	0,  // 8: com.latenighthack.social.login.v2.PasskeyCeremonyRecord.type:type_name -> com.latenighthack.social.login.v2.CeremonyType
-	9,  // [9:9] is the sub-list for method output_type
-	9,  // [9:9] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	15, // 8: com.latenighthack.social.login.v2.BindTicketRecord.consumed_method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	0,  // 9: com.latenighthack.social.login.v2.PasskeyCeremonyRecord.type:type_name -> com.latenighthack.social.login.v2.CeremonyType
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_login_v2_storage_proto_init() }
