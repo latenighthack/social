@@ -46,3 +46,22 @@ The wire contract and server/client rules are in `docs/go/login-v2.md`; it super
 - `cd go && go test -race ./... && go vet ./...` on memory, sqlite and postgres (ephemeral initdb).
 - Large tests: KMP JVM tests launch `socialtestd` (ktbuf Go) and run login, content and rooms flows, plus Fullhouse consumer regression for the Kotlin side.
 - Negative suites: replay, expiry, collisions, concurrent bind, last-method removal, duplicate finalize, overwrite after finalize, idle trace (zero wakeups after a 24h fake clock).
+
+## Status (2026-12-19)
+Merged on `go/social`: scaffold + bindings, signing parity (Kotlin↔Go fixtures), rooms Join port
+(custodial, excluded from Slowpost), remote content + RemoteAssets (fs/S3/memory; app/origin/CDN/
+CloudFront), login.v2 contract + Go server (Apple, Google, phone, passkeys; HMAC identifiers; phone
+moves immediately; fixed PRF input; race-free on Postgres), public `social` package, S1 large tests
+(KMP client vs Kotlin, Go memory, Go SQLite — all green), KMP login.v2 client + iOS/Android/JS
+passkey and secret-storage adapters.
+
+Pending / external:
+- Owner-only reads for account room + profile-private keyspaces (Lockers `AccessPolicyProvider`,
+  `RoomReadAuthority` connector hook) — Lockers in progress; then Social policy + hook + flip S1 (c).
+- `HostDeps.Owned` owner-routed wakes for expiry partitions — Lockers in progress.
+- ktcrypto 0.1.1 (AES-GCM AAD, HMAC, HKDF, Node RNG): local Fullhouse only; needs external release.
+  Until then build with `-PfhWorkspace=…/.fh-worktrees/ktcrypto-aead-hkdf/.fh/dependencies.json
+  -Dmaven.repo.local=…/.fh/maven`.
+- protoc-gen-kt bytes redaction in `toString()` (branch `security/redact-bytes-tostring`): needs a
+  generator release and Fullhouse `protocGenKt` pin bump.
+- S3/S4/S5 milestones: avatar restore on second device, relationships, slowpostd composition.
