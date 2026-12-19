@@ -1,14 +1,12 @@
 package com.latenighthack.social.profiles.domain
 
 import com.latenighthack.ktbuf.net.RpcClient
-import com.latenighthack.ktbuf.test.server.runTestWithServer
+import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktstore.*
 import com.latenighthack.lockers.common.v1.*
 import com.latenighthack.lockers.connector.*
-import com.latenighthack.lockers.server.*
 import com.latenighthack.social.account.domain.*
 import com.latenighthack.social.profiles.v1.*
-import io.ktor.server.application.Application
 import kotlinx.coroutines.flow.first
 import kotlin.test.*
 
@@ -28,7 +26,7 @@ class SecretConfidentialityRegressionTest {
         account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
         return Party(account, profiles, lockers)
     }
-    @Test(timeout=30000) fun accountPublicIdMustNotRevealPrivateProfileKeys() = runTestWithServer(Application::attachTestServices) { server, _ ->
+    @Test(timeout=30000) fun accountPublicIdMustNotRevealPrivateProfileKeys() = runSocialServerTest { server ->
         val owner = party(server.rpcClient)
         val stranger = party(server.rpcClient)
         try {

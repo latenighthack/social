@@ -1,6 +1,6 @@
 package com.latenighthack.social.account.domain
 
-import com.latenighthack.ktbuf.test.server.runTestWithServer
+import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktcrypto.Secp256r1KeyPair
 import com.latenighthack.ktcrypto.encode
 import com.latenighthack.ktcrypto.generate
@@ -10,14 +10,11 @@ import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.common.RoomKeying
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.LockersClient
-import com.latenighthack.lockers.server.attachTestServices
-import com.latenighthack.lockers.server.rpcClient
 import com.latenighthack.social.account.domain.AccountManager.Lifecycle
 import com.latenighthack.social.account.v1.AccountRecord
 import com.latenighthack.social.account.v1.AccountState
 import com.latenighthack.social.account.v1.fromByteArray
 import com.latenighthack.social.account.v1.toByteArray
-import io.ktor.server.application.Application
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlin.test.Test
@@ -31,7 +28,7 @@ class AccountManagerRestoreIntegrationTest {
 
     @Test(timeout = 30_000)
     fun `restoreAccount adopts the key and loads the existing private room`() =
-        runTestWithServer(Application::attachTestServices) { server, _ ->
+        runSocialServerTest { server ->
             val keyPair = Secp256r1KeyPair.generate()
 
             // First device: seed its store with the identity and let it create the private room
@@ -101,7 +98,7 @@ class AccountManagerRestoreIntegrationTest {
 
     @Test(timeout = 30_000)
     fun `restoreAccount fails and persists nothing when the room has no account state`() =
-        runTestWithServer(Application::attachTestServices) { server, _ ->
+        runSocialServerTest { server ->
             // A key that was never used to create an account — its private room is empty.
             val keyPair = Secp256r1KeyPair.generate()
 

@@ -1,5 +1,6 @@
 plugins {
     id("social.kmp-library")
+    id("social.go-large-test")
 }
 
 kotlin {
@@ -32,6 +33,7 @@ kotlin {
                 implementation(libs.ktor.server.websockets)
                 implementation(libs.lockers.server)
                 implementation(libs.lockers.server.test)
+                implementation(projects.socialLargeTest)
             }
         }
     }

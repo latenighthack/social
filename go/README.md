@@ -30,3 +30,16 @@ paths, plus the `RemoteAssets` reserve → upload → finalize → resolve servi
 `blobtest` is the conformance suite every `BlobStore` runs. Reservation expiry is a single one-shot
 `Wake.Schedule`; there is no sweep loop. Never log request URLs or query strings for `/content`: they
 carry upload capabilities.
+
+## Large tests (KMP client against Go)
+
+`FoundationLargeTest` and the existing account/profiles integration tests run their unchanged bodies on
+the in-process Kotlin server (`jvmTest`) and on `socialtestd` (`jvmGoTest` on memory, `jvmGoSqliteTest`
+on a file-backed SQLite store). The fixture is `:social-large-test`; it builds `socialtestd` from `go/`.
+
+```sh
+./gradlew :account-domain:jvmTest :profiles-domain:jvmTest      # Kotlin server
+./gradlew goLargeTest -Psocial.goServer=true                    # Go: memory + SQLite (or SOCIAL_GO_SERVER=1)
+```
+
+If the `replace` to kitkit does not resolve, pass `-Psocial.go.modfile=<go.mod copy with an absolute replace>`.
