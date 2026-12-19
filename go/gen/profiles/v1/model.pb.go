@@ -231,6 +231,61 @@ func (x *LocalProfile) GetProfile() *Profile {
 	return nil
 }
 
+// Device-local record of an encrypted avatar revision whose variants are still uploading. It is
+// published as the profile's avatar disclosure once every variant is finalized, surviving restarts.
+// Keyed by profile id; a newer revision replaces an unpublished older one.
+type LocalPendingAvatar struct {
+	state         protoimpl.MessageState            `protogen:"open.v1"`
+	ProfileId     *ProfileId                        `protobuf:"bytes,1,opt,name=profile_id,json=profileId,proto3" json:"profile_id,omitempty"`
+	Avatar        *Profile_DisclosurePayload_Avatar `protobuf:"bytes,2,opt,name=avatar,proto3" json:"avatar,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LocalPendingAvatar) Reset() {
+	*x = LocalPendingAvatar{}
+	mi := &file_profiles_v1_model_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LocalPendingAvatar) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LocalPendingAvatar) ProtoMessage() {}
+
+func (x *LocalPendingAvatar) ProtoReflect() protoreflect.Message {
+	mi := &file_profiles_v1_model_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LocalPendingAvatar.ProtoReflect.Descriptor instead.
+func (*LocalPendingAvatar) Descriptor() ([]byte, []int) {
+	return file_profiles_v1_model_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *LocalPendingAvatar) GetProfileId() *ProfileId {
+	if x != nil {
+		return x.ProfileId
+	}
+	return nil
+}
+
+func (x *LocalPendingAvatar) GetAvatar() *Profile_DisclosurePayload_Avatar {
+	if x != nil {
+		return x.Avatar
+	}
+	return nil
+}
+
 // The disclosed content wrapped by each SignedContent. Read a value with the typed helper,
 // which parses a SignedContent's content back to a DisclosurePayload.
 type Profile_DisclosurePayload struct {
@@ -249,7 +304,7 @@ type Profile_DisclosurePayload struct {
 
 func (x *Profile_DisclosurePayload) Reset() {
 	*x = Profile_DisclosurePayload{}
-	mi := &file_profiles_v1_model_proto_msgTypes[4]
+	mi := &file_profiles_v1_model_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -261,7 +316,7 @@ func (x *Profile_DisclosurePayload) String() string {
 func (*Profile_DisclosurePayload) ProtoMessage() {}
 
 func (x *Profile_DisclosurePayload) ProtoReflect() protoreflect.Message {
-	mi := &file_profiles_v1_model_proto_msgTypes[4]
+	mi := &file_profiles_v1_model_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -334,7 +389,7 @@ type Profile_DisclosurePayload_DisplayName struct {
 
 func (x *Profile_DisclosurePayload_DisplayName) Reset() {
 	*x = Profile_DisclosurePayload_DisplayName{}
-	mi := &file_profiles_v1_model_proto_msgTypes[5]
+	mi := &file_profiles_v1_model_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -346,7 +401,7 @@ func (x *Profile_DisclosurePayload_DisplayName) String() string {
 func (*Profile_DisclosurePayload_DisplayName) ProtoMessage() {}
 
 func (x *Profile_DisclosurePayload_DisplayName) ProtoReflect() protoreflect.Message {
-	mi := &file_profiles_v1_model_proto_msgTypes[5]
+	mi := &file_profiles_v1_model_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -369,17 +424,25 @@ func (x *Profile_DisclosurePayload_DisplayName) GetValue() string {
 	return ""
 }
 
-// The profile's avatar photo, carried as the URL the uploaded bytes are served from.
+// The profile's avatar photo. Legacy clients carry the plaintext URL in download_url. An
+// encrypted avatar instead names a RemoteAssets asset: each variant was encrypted on device
+// with its own random AES-256-GCM key (AAD binds asset id, variant and revision) and uploaded
+// as ciphertext. The keys travel only here. Replacing the photo publishes a new asset with a
+// higher revision; copies already disclosed cannot be recalled.
 type Profile_DisclosurePayload_Avatar struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	DownloadUrl   string                 `protobuf:"bytes,1,opt,name=download_url,json=downloadUrl,proto3" json:"download_url,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	DownloadUrl string                 `protobuf:"bytes,1,opt,name=download_url,json=downloadUrl,proto3" json:"download_url,omitempty"`
+	// Opaque RemoteAssets asset id holding this revision's variants.
+	AssetId       string                                               `protobuf:"bytes,2,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	Revision      int64                                                `protobuf:"varint,3,opt,name=revision,proto3" json:"revision,omitempty"`
+	Variants      []*Profile_DisclosurePayload_Avatar_EncryptedVariant `protobuf:"bytes,4,rep,name=variants,proto3" json:"variants,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Profile_DisclosurePayload_Avatar) Reset() {
 	*x = Profile_DisclosurePayload_Avatar{}
-	mi := &file_profiles_v1_model_proto_msgTypes[6]
+	mi := &file_profiles_v1_model_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -391,7 +454,7 @@ func (x *Profile_DisclosurePayload_Avatar) String() string {
 func (*Profile_DisclosurePayload_Avatar) ProtoMessage() {}
 
 func (x *Profile_DisclosurePayload_Avatar) ProtoReflect() protoreflect.Message {
-	mi := &file_profiles_v1_model_proto_msgTypes[6]
+	mi := &file_profiles_v1_model_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -414,24 +477,126 @@ func (x *Profile_DisclosurePayload_Avatar) GetDownloadUrl() string {
 	return ""
 }
 
+func (x *Profile_DisclosurePayload_Avatar) GetAssetId() string {
+	if x != nil {
+		return x.AssetId
+	}
+	return ""
+}
+
+func (x *Profile_DisclosurePayload_Avatar) GetRevision() int64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *Profile_DisclosurePayload_Avatar) GetVariants() []*Profile_DisclosurePayload_Avatar_EncryptedVariant {
+	if x != nil {
+		return x.Variants
+	}
+	return nil
+}
+
+type Profile_DisclosurePayload_Avatar_EncryptedVariant struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RemoteAssets variant label, for example original or thumb.
+	Variant string `protobuf:"bytes,1,opt,name=variant,proto3" json:"variant,omitempty"`
+	// 32-byte AES-256-GCM content key of this variant.
+	ContentKey []byte `protobuf:"bytes,2,opt,name=content_key,json=contentKey,proto3" json:"content_key,omitempty"`
+	// SHA-256 of the uploaded ciphertext.
+	Sha256 []byte `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	// MIME type of the decrypted image.
+	MimeType      string `protobuf:"bytes,4,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) Reset() {
+	*x = Profile_DisclosurePayload_Avatar_EncryptedVariant{}
+	mi := &file_profiles_v1_model_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Profile_DisclosurePayload_Avatar_EncryptedVariant) ProtoMessage() {}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) ProtoReflect() protoreflect.Message {
+	mi := &file_profiles_v1_model_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Profile_DisclosurePayload_Avatar_EncryptedVariant.ProtoReflect.Descriptor instead.
+func (*Profile_DisclosurePayload_Avatar_EncryptedVariant) Descriptor() ([]byte, []int) {
+	return file_profiles_v1_model_proto_rawDescGZIP(), []int{1, 0, 1, 0}
+}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) GetVariant() string {
+	if x != nil {
+		return x.Variant
+	}
+	return ""
+}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) GetContentKey() []byte {
+	if x != nil {
+		return x.ContentKey
+	}
+	return nil
+}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) GetSha256() []byte {
+	if x != nil {
+		return x.Sha256
+	}
+	return nil
+}
+
+func (x *Profile_DisclosurePayload_Avatar_EncryptedVariant) GetMimeType() string {
+	if x != nil {
+		return x.MimeType
+	}
+	return ""
+}
+
 var File_profiles_v1_model_proto protoreflect.FileDescriptor
 
 const file_profiles_v1_model_proto_rawDesc = "" +
 	"\n" +
 	"\x17profiles/v1/model.proto\x12$com.latenighthack.social.profiles.v1\x1a\x17common/v1/signing.proto\"(\n" +
 	"\tProfileId\x12\x1b\n" +
-	"\traw_value\x18\x01 \x01(\fR\brawValue\"\xf5\x03\n" +
+	"\traw_value\x18\x01 \x01(\fR\brawValue\"\xa7\x06\n" +
 	"\aProfile\x12S\n" +
-	"\vdisclosures\x18\x01 \x03(\v21.com.latenighthack.social.common.v1.SignedContentR\vdisclosures\x1a\x94\x03\n" +
+	"\vdisclosures\x18\x01 \x03(\v21.com.latenighthack.social.common.v1.SignedContentR\vdisclosures\x1a\xc6\x05\n" +
 	"\x11DisclosurePayload\x12p\n" +
 	"\fdisplay_name\x18\x01 \x01(\v2K.com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.DisplayNameH\x00R\vdisplayName\x12`\n" +
 	"\x06avatar\x18\x03 \x01(\v2F.com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.AvatarH\x00R\x06avatar\x12N\n" +
 	"\n" +
 	"profile_id\x18\x02 \x01(\v2/.com.latenighthack.social.profiles.v1.ProfileIdR\tprofileId\x1a#\n" +
 	"\vDisplayName\x12\x14\n" +
-	"\x05value\x18\x01 \x01(\tR\x05value\x1a+\n" +
+	"\x05value\x18\x01 \x01(\tR\x05value\x1a\xdc\x02\n" +
 	"\x06Avatar\x12!\n" +
-	"\fdownload_url\x18\x01 \x01(\tR\vdownloadUrlB\t\n" +
+	"\fdownload_url\x18\x01 \x01(\tR\vdownloadUrl\x12\x19\n" +
+	"\basset_id\x18\x02 \x01(\tR\aassetId\x12\x1a\n" +
+	"\brevision\x18\x03 \x01(\x03R\brevision\x12s\n" +
+	"\bvariants\x18\x04 \x03(\v2W.com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar.EncryptedVariantR\bvariants\x1a\x82\x01\n" +
+	"\x10EncryptedVariant\x12\x18\n" +
+	"\avariant\x18\x01 \x01(\tR\avariant\x12\x1f\n" +
+	"\vcontent_key\x18\x02 \x01(\fR\n" +
+	"contentKey\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\fR\x06sha256\x12\x1b\n" +
+	"\tmime_type\x18\x04 \x01(\tR\bmimeTypeB\t\n" +
 	"\acontent\"\xb4\x01\n" +
 	"\rProfileSource\x12N\n" +
 	"\n" +
@@ -442,7 +607,11 @@ const file_profiles_v1_model_proto_rawDesc = "" +
 	"\fLocalProfile\x12N\n" +
 	"\n" +
 	"profile_id\x18\x01 \x01(\v2/.com.latenighthack.social.profiles.v1.ProfileIdR\tprofileId\x12G\n" +
-	"\aprofile\x18\x02 \x01(\v2-.com.latenighthack.social.profiles.v1.ProfileR\aprofileB&\n" +
+	"\aprofile\x18\x02 \x01(\v2-.com.latenighthack.social.profiles.v1.ProfileR\aprofile\"\xc4\x01\n" +
+	"\x12LocalPendingAvatar\x12N\n" +
+	"\n" +
+	"profile_id\x18\x01 \x01(\v2/.com.latenighthack.social.profiles.v1.ProfileIdR\tprofileId\x12^\n" +
+	"\x06avatar\x18\x02 \x01(\v2F.com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.AvatarR\x06avatarB&\n" +
 	"$com.latenighthack.social.profiles.v1b\x06proto3"
 
 var (
@@ -457,30 +626,35 @@ func file_profiles_v1_model_proto_rawDescGZIP() []byte {
 	return file_profiles_v1_model_proto_rawDescData
 }
 
-var file_profiles_v1_model_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_profiles_v1_model_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_profiles_v1_model_proto_goTypes = []any{
-	(*ProfileId)(nil),                             // 0: com.latenighthack.social.profiles.v1.ProfileId
-	(*Profile)(nil),                               // 1: com.latenighthack.social.profiles.v1.Profile
-	(*ProfileSource)(nil),                         // 2: com.latenighthack.social.profiles.v1.ProfileSource
-	(*LocalProfile)(nil),                          // 3: com.latenighthack.social.profiles.v1.LocalProfile
-	(*Profile_DisclosurePayload)(nil),             // 4: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload
-	(*Profile_DisclosurePayload_DisplayName)(nil), // 5: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.DisplayName
-	(*Profile_DisclosurePayload_Avatar)(nil),      // 6: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar
-	(*v1.SignedContent)(nil),                      // 7: com.latenighthack.social.common.v1.SignedContent
+	(*ProfileId)(nil),                                         // 0: com.latenighthack.social.profiles.v1.ProfileId
+	(*Profile)(nil),                                           // 1: com.latenighthack.social.profiles.v1.Profile
+	(*ProfileSource)(nil),                                     // 2: com.latenighthack.social.profiles.v1.ProfileSource
+	(*LocalProfile)(nil),                                      // 3: com.latenighthack.social.profiles.v1.LocalProfile
+	(*LocalPendingAvatar)(nil),                                // 4: com.latenighthack.social.profiles.v1.LocalPendingAvatar
+	(*Profile_DisclosurePayload)(nil),                         // 5: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload
+	(*Profile_DisclosurePayload_DisplayName)(nil),             // 6: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.DisplayName
+	(*Profile_DisclosurePayload_Avatar)(nil),                  // 7: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar
+	(*Profile_DisclosurePayload_Avatar_EncryptedVariant)(nil), // 8: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar.EncryptedVariant
+	(*v1.SignedContent)(nil),                                  // 9: com.latenighthack.social.common.v1.SignedContent
 }
 var file_profiles_v1_model_proto_depIdxs = []int32{
-	7, // 0: com.latenighthack.social.profiles.v1.Profile.disclosures:type_name -> com.latenighthack.social.common.v1.SignedContent
-	0, // 1: com.latenighthack.social.profiles.v1.ProfileSource.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
-	0, // 2: com.latenighthack.social.profiles.v1.LocalProfile.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
-	1, // 3: com.latenighthack.social.profiles.v1.LocalProfile.profile:type_name -> com.latenighthack.social.profiles.v1.Profile
-	5, // 4: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.display_name:type_name -> com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.DisplayName
-	6, // 5: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.avatar:type_name -> com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar
-	0, // 6: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
-	7, // [7:7] is the sub-list for method output_type
-	7, // [7:7] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	9,  // 0: com.latenighthack.social.profiles.v1.Profile.disclosures:type_name -> com.latenighthack.social.common.v1.SignedContent
+	0,  // 1: com.latenighthack.social.profiles.v1.ProfileSource.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
+	0,  // 2: com.latenighthack.social.profiles.v1.LocalProfile.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
+	1,  // 3: com.latenighthack.social.profiles.v1.LocalProfile.profile:type_name -> com.latenighthack.social.profiles.v1.Profile
+	0,  // 4: com.latenighthack.social.profiles.v1.LocalPendingAvatar.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
+	7,  // 5: com.latenighthack.social.profiles.v1.LocalPendingAvatar.avatar:type_name -> com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar
+	6,  // 6: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.display_name:type_name -> com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.DisplayName
+	7,  // 7: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.avatar:type_name -> com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar
+	0,  // 8: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.profile_id:type_name -> com.latenighthack.social.profiles.v1.ProfileId
+	8,  // 9: com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar.variants:type_name -> com.latenighthack.social.profiles.v1.Profile.DisclosurePayload.Avatar.EncryptedVariant
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_profiles_v1_model_proto_init() }
@@ -488,7 +662,7 @@ func file_profiles_v1_model_proto_init() {
 	if File_profiles_v1_model_proto != nil {
 		return
 	}
-	file_profiles_v1_model_proto_msgTypes[4].OneofWrappers = []any{
+	file_profiles_v1_model_proto_msgTypes[5].OneofWrappers = []any{
 		(*Profile_DisclosurePayload_DisplayName_)(nil),
 		(*Profile_DisclosurePayload_Avatar_)(nil),
 	}
@@ -498,7 +672,7 @@ func file_profiles_v1_model_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_profiles_v1_model_proto_rawDesc), len(file_profiles_v1_model_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

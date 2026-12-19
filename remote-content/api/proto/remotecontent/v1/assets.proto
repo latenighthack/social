@@ -74,6 +74,28 @@ message ResolveAssetResponse {
   bytes sha256 = 5;
 }
 
+// Device-local durable record of one asset variant whose ciphertext has not yet been accepted. The
+// client reserves first (the asset id is server-minted), encrypts, then records the bytes here so a
+// background loop can PUT and finalize them, surviving restarts. Never sent over the wire. Keyed by
+// asset id and variant; removed once finalized.
+message PendingAssetUpload {
+  string asset_id = 1;
+  string variant = 2;
+  // The write capability from ReserveAsset. Secret: never logged.
+  UploadCapability upload = 3;
+  // The exact bytes to upload (already encrypted by the caller).
+  bytes bytes = 4;
+  // SHA-256 of bytes, sent at finalize.
+  bytes sha256 = 5;
+  // True once a PUT was accepted: a resumed upload goes straight to finalize. Cleared when finalize
+  // reports that the staged bytes are missing or differ, so the next attempt PUTs again.
+  bool uploaded = 6;
+  int64 created_at_millis = 7;
+  string owner_account_id = 8;
+  int64 attempts = 9;
+  string failure_reason = 10;
+}
+
 service RemoteAssets {
   // Reserves an asset variant and returns an upload capability.
   rpc ReserveAsset(ReserveAssetRequest) returns (ReserveAssetResponse);
