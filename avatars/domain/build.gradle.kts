@@ -32,6 +32,11 @@ kotlin {
                 implementation(libs.lockers.server)
                 implementation(libs.lockers.server.test)
                 implementation(projects.socialLargeTest)
+                // RelationshipsLargeTest wires contacts and rooms next to avatars, as an app does,
+                // and signs a forged disclosure.
+                implementation(projects.contactsDomain)
+                implementation(projects.roomsDomain)
+                implementation(projects.socialCommonDomain)
             }
         }
     }

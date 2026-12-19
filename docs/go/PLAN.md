@@ -74,4 +74,10 @@ Pending / external:
   profile Avatar, publish after finalize), socialtestd content flags, large tests on filesystem / S3 /
   CDN. Open: platform thumbnail generation, profile disclosures readable by anyone with the profile id
   (keyspace 3 is open), content Owner hook unset in socialtestd.
-- S4/S5 milestones: relationships, slowpostd composition.
+- S4 relationships (branch `s4/relationships`): `RelationshipsLargeTest` on Kotlin, Go memory and Go
+  SQLite; see `docs/go/relationships.md`. Fixed: contact mutations right after a restart were denied
+  on Go (unattested read before the session opened); the root cause is in the connector's
+  `OwnerReadAttestor`. Open: a block is client-only and does not stop the blocked profile reading
+  public disclosures (needs audience-scoped encrypted disclosures); profile keys cannot rotate (the
+  key is the identity).
+- S5 milestone: slowpostd composition.
