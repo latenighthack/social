@@ -78,7 +78,10 @@ Pending / external:
 - S4 relationships — merged: `RelationshipsLargeTest` on Kotlin, Go memory and Go SQLite; see
   `docs/go/relationships.md`. Fixed: contact mutations right after a restart were denied on Go
   (unattested read before the session opened); the root cause is in the connector's
-  `OwnerReadAttestor` (reported to Lockers). Open: a block is client-only and does not stop the blocked
+  `OwnerReadAttestor`; Lockers is fixing it (reads wait for a session; new
+  `RoomReadAuthority.requiresAttestation`). When it lands: override `requiresAttestation` → true only
+  for keyspaces 1, 2, 8, 10 in `AccountKeySource`/`ProfileKeySource`, then drop the
+  `ContactsManagerImpl` session wait. Open: a block is client-only and does not stop the blocked
   profile reading public disclosures (needs audience-scoped encrypted disclosures); profile keys cannot
   rotate (the key is the identity); `rooms.createGroup` right after restart fails until profiles load.
 - S5 slowpostd composition: waiting on the owner's review of the slowpostd plan.
