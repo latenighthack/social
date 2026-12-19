@@ -57,3 +57,34 @@ func TestDevhostOnRealLockersHost(t *testing.T) {
 		t.Fatalf("armed=%d after firing", h.Armed())
 	}
 }
+
+type seedExt struct{ ext }
+
+func (e *seedExt) Name() string { return "seed" }
+func (e *seedExt) Migrations() []host.Migration {
+	create, seed := `CREATE TABLE seeded(n INTEGER)`, `INSERT INTO seeded(n) VALUES(1)`
+	return []host.Migration{
+		{Version: 1, Name: "create", SQL: map[host.Dialect]string{host.SQLite: create, host.Memory: create}},
+		{Version: 2, Name: "seed", SQL: map[host.Dialect]string{host.SQLite: seed, host.Memory: seed}},
+	}
+}
+
+// Migrations run once per database: reopening the same file must not re-run them (CREATE TABLE
+// would fail and the seed row would double).
+func TestMigrationsRunOnce(t *testing.T) {
+	ctx := context.Background()
+	dsn := t.TempDir() + "/devhost.db"
+	for i := 0; i < 2; i++ {
+		h, err := Open(ctx, dsn, NewFakeClock(time.Unix(0, 0)), &seedExt{})
+		if err != nil {
+			t.Fatalf("open #%d: %v", i+1, err)
+		}
+		var n int
+		if err := h.DB().QueryRow(`SELECT COUNT(*) FROM seeded`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("open #%d: seed rows=%d err=%v", i+1, n, err)
+		}
+		if err := h.Shutdown(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

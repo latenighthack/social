@@ -10,3 +10,13 @@ Go server support for Social, composed as extensions of the Lockers Go host. See
 ```sh
 cd go && go test -race ./... && go vet ./...
 ```
+
+## Signing and test harness
+
+- `internal/signing` verifies SignedContent (single and laddered) and implements sealing. Golden
+  fixtures in `internal/signing/testdata` are shared with Kotlin (`SigningFixturesTest` in
+  `common/domain`). `kotlin_*.json` come from Kotlin, `go_*.json` from Go; both sides verify all four.
+  Regenerate with `SOCIAL_WRITE_FIXTURES=1` (Kotlin: `./gradlew :social-common-domain:jvmTest`,
+  then Go: `cd go && go test ./internal/signing`); normal runs only read them.
+- `socialtest` has the fake OIDC issuer, SMS sink and ktbuf unary client; `cmd/socialtestd` boots the
+  host with the extensions listed in `register()` and prints `READY <addr>`.
