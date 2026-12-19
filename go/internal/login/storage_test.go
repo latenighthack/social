@@ -53,6 +53,8 @@ var crossStorage = []struct {
 	{"PhoneConcurrency", TestPhoneConcurrency},
 	{"PhoneReassignment", TestPhoneReassignment},
 	{"PhoneReassignmentRace", TestPhoneReassignmentRace},
+	{"PhoneSwapRace", TestPhoneSwapRace},
+	{"PhoneTakeoverRace", TestPhoneTakeoverRace},
 	{"PasskeyAssertionNegatives", TestPasskeyAssertionNegatives},
 	{"PasskeyPRFOutputRejectedAndNotPersisted", TestPasskeyPRFOutputRejectedAndNotPersisted},
 	{"RateLimits", TestRateLimits},
@@ -76,6 +78,9 @@ func TestOnSQLiteFile(t *testing.T) {
 
 func TestOnPostgres(t *testing.T) {
 	if err := pg.available(); err != nil {
+		if os.Getenv("LOGIN_TEST_REQUIRE_PG") != "" {
+			t.Fatalf("postgres required but unavailable: %v", err)
+		}
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	runOn(t, func(t *testing.T, c *lockers.Config) {

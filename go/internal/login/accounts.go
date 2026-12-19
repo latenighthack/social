@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sort"
 
 	commonv1 "github.com/latenighthack/social/go/gen/common/v1"
 	loginv2 "github.com/latenighthack/social/go/gen/login/v2"
@@ -14,36 +15,91 @@ import (
 // decides conflicts:
 //   - bound to this account: OK with the existing method (same is true);
 //   - a PHONE number bound to another account: the number moves here (reassignment, §5.4.1): the
-//     old account's phone method is deleted under its account lock and this one is inserted;
+//     old account's phone method is deleted under its account lock and this one is inserted, in
+//     this transaction, so the number is never bound twice or to nobody. Of several concurrent
+//     redemptions the last to commit holds the number; none of them is refused;
 //   - anything else bound to another account: ALREADY_BOUND.
+//
+// Callers have already taken lockBinding's locks, so the holder cannot change underneath this
+// except by its own account removing the method; the loop absorbs that.
 func (s *service) placeMethod(ctx context.Context, tx host.Tx, t *ticketRow, account []byte) (m *methodRow, result loginv2.LoginResult, same bool, err error) {
 	const bound = loginv2.LoginResult_LOGIN_RESULT_ALREADY_BOUND
-	m, ok, err := s.insertMethod(ctx, tx, t, account)
-	if err != nil || ok {
-		return m, loginv2.LoginResult_LOGIN_RESULT_OK, false, err
+	for range 3 {
+		m, ok, err := s.insertMethod(ctx, tx, t, account)
+		if err != nil || ok {
+			return m, loginv2.LoginResult_LOGIN_RESULT_OK, false, err
+		}
+		existing, err := s.methodBySubject(ctx, tx, t.kind, t.subject, true)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if existing == nil {
+			continue // released since the insert conflicted: try again
+		}
+		if bytes.Equal(existing.account, account) {
+			return existing, loginv2.LoginResult_LOGIN_RESULT_OK, true, nil
+		}
+		if t.kind != loginv2.MethodKind_METHOD_KIND_PHONE {
+			return nil, bound, false, nil
+		}
+		if _, err := s.account(ctx, tx, existing.account, true); err != nil {
+			return nil, 0, false, err
+		}
+		if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM login_methods WHERE method_id = ?`), existing.id); err != nil {
+			return nil, 0, false, err
+		}
+		if m, ok, err = s.insertMethod(ctx, tx, t, account); err != nil {
+			return nil, 0, false, err
+		} else if ok {
+			afterCommit(tx, func() { s.log.Info("login: phone number reassigned to another account") })
+			return m, loginv2.LoginResult_LOGIN_RESULT_OK, false, nil
+		}
 	}
-	existing, err := s.methodBySubject(ctx, tx, t.kind, t.subject)
-	if err != nil || existing == nil {
-		return nil, bound, false, err
-	}
-	if bytes.Equal(existing.account, account) {
-		return existing, loginv2.LoginResult_LOGIN_RESULT_OK, true, nil
-	}
-	if t.kind != loginv2.MethodKind_METHOD_KIND_PHONE {
-		return nil, bound, false, nil
-	}
-	if _, err := s.account(ctx, tx, existing.account, true); err != nil {
-		return nil, 0, false, err
-	}
-	if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM login_methods WHERE method_id = ?`), existing.id); err != nil {
-		return nil, 0, false, err
-	}
-	if m, ok, err = s.insertMethod(ctx, tx, t, account); err != nil || !ok {
-		return nil, bound, false, err
-	}
-	afterCommit(tx, func() { s.log.Info("login: phone number reassigned to another account") })
-	return m, loginv2.LoginResult_LOGIN_RESULT_OK, false, nil
+	return nil, bound, false, nil
 }
+
+// lockBinding takes, before anything else of the account is read or written, every lock a
+// binding change needs, in the one global order (docs/go/login-v2.md §6):
+//
+//  1. the ticket row (by the caller),
+//  2. the identifier: a transaction-scoped advisory lock keyed by the subject HMAC on PostgreSQL
+//     (it exists even when no row does yet, so it also orders first-time inserts),
+//  3. account rows in ascending account-id order.
+//
+// Only a phone number can touch two accounts, so only phone tickets lock more than the caller's
+// own account. SQLite's single writer needs none of it.
+func (s *service) lockBinding(ctx context.Context, tx host.Tx, t *ticketRow, own []byte) error {
+	if t.kind != loginv2.MethodKind_METHOD_KIND_PHONE {
+		return nil
+	}
+	if s.deps.Dialect == host.Postgres {
+		var key int32
+		for _, b := range t.subject[:4] {
+			key = key<<8 | int32(b)
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, advisoryClass, key); err != nil {
+			return err
+		}
+	}
+	holder, err := s.methodBySubject(ctx, tx, t.kind, t.subject, false)
+	if err != nil {
+		return err
+	}
+	ids := [][]byte{own}
+	if holder != nil && !bytes.Equal(holder.account, own) {
+		ids = append(ids, holder.account)
+	}
+	sort.Slice(ids, func(i, j int) bool { return bytes.Compare(ids[i], ids[j]) < 0 })
+	for _, id := range ids {
+		if _, err := s.account(ctx, tx, id, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// advisoryClass namespaces login's PostgreSQL advisory locks.
+const advisoryClass int32 = 0x4c4f4749
 
 // ---- CreateAccount (§5.6) ----------------------------------------------------------------------
 
@@ -77,6 +133,9 @@ func (s *service) createAccount(ctx context.Context, req *loginv2.CreateAccountR
 			// Issued under a rotated-out identifier key; the client proves the method again.
 			resp = &loginv2.CreateAccountResponse{Result: loginv2.LoginResult_LOGIN_RESULT_EXPIRED}
 			return nil
+		}
+		if err := s.lockBinding(ctx, tx, t, account); err != nil {
+			return err
 		}
 		existing, err := s.account(ctx, tx, account, true)
 		if err != nil {
@@ -160,6 +219,9 @@ func (s *service) bind(ctx context.Context, req *loginv2.BindRequest) (*loginv2.
 		}
 		if t.keyVersion != s.keyVersion() {
 			return result(loginv2.LoginResult_LOGIN_RESULT_EXPIRED)
+		}
+		if err := s.lockBinding(ctx, tx, t, account); err != nil {
+			return err
 		}
 		acct, err := s.account(ctx, tx, account, true)
 		if err != nil {

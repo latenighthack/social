@@ -424,7 +424,11 @@ Server: run §3.1. Then, in one txn, apply steps 1 to 3 of §5.6, followed by:
    immediately**. The old account keeps its keyring and other methods, and may be left with zero
    methods (it is then reachable only from its enrolled devices, which hold the account key and can
    Bind again). Wrappers are keyed by account, so nothing of the old account is visible to the new
-   one. Any other kind on a different account returns `ALREADY_BOUND`.
+   one. Any other kind on a different account returns `ALREADY_BOUND`. Redemptions of tickets for
+   one number can run concurrently, and each verified redemption moves the number: none is refused
+   with `ALREADY_BOUND` because another redemption got there first. The number ends up on the
+   redemption that commits last, bound exactly once, and each ticket is still consumed once. The
+   move (delete and insert) is one txn, so the number is never bound twice or to nobody.
 8. Insert the wrappers. Record consumption for OK and ALREADY_BOUND.
 
 `INVALID`, `EXPIRED`, `UNKNOWN_ACCOUNT`, `LIMIT_EXCEEDED` and `REVISION_CONFLICT` leave the ticket
@@ -510,7 +514,16 @@ phone number or provider subject in plaintext.
 Per-dialect migrations (SQLite and PostgreSQL) MUST declare the unique constraints shown in bold.
 Every write that changes an account's methods, wrappers or keyring MUST lock the account row first.
 Doing so serializes concurrent links, removals and keyring writes for that account. On PostgreSQL
-(READ COMMITTED) locks are `SELECT … FOR UPDATE`. Expired rows are removed lazily on read and by a
+(READ COMMITTED) locks are `SELECT … FOR UPDATE`.
+
+A txn that can touch more than one account (a phone number moving between accounts, §5.7 step 7)
+MUST take its locks in one global order, so that two moves in opposite directions cannot deadlock:
+the ticket row, then the identifier (a transaction-scoped advisory lock keyed by the subject HMAC,
+which also orders first-time inserts when no row exists yet), then account rows in ascending
+`account_id` byte order. The lock for the other account is taken before any write, from a read of
+the current holder, and the move re-checks the holder once all locks are held. The host retries
+deadlocks (SQLSTATE 40P01) and serialization failures (40001) as a backstop, but a retry is not a
+substitute for the order. Expired rows are removed lazily on read and by a
 one-shot wake scheduled for the earliest deadline plus a one-minute grace; there is no periodic job.
 
 ### 6.1 Identifiers at rest
