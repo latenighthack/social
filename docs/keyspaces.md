@@ -30,5 +30,6 @@ here before shipping a new feature.
 ## Signed-content labels
 
 Signature labels are separate from locker keyspaces: profile disclosure = 1, room-info disclosure = 2,
-message = 3, read receipt = 4, typing = 5, direct invite = 6. Receipt and typing signatures bind the
+message = 3, read receipt = 4, typing = 5, direct invite = 6, login.v2 account authorization = 7
+(`AccountAuthorization`, see `docs/go/login-v2.md`). Receipt and typing signatures bind the
 claimed profile and room as well as the content; a shared room write key is not proof of authorship.

@@ -1,0 +1,141 @@
+syntax = "proto3";
+
+package com.latenighthack.social.login.v2;
+
+option java_package = "com.latenighthack.social.login.v2";
+
+import "login/v2/login_service.proto";
+
+// Server-internal records for the non-custodial login.v2 store. These are NEVER returned to a
+// client as-is. They describe the logical schema; a server may persist them as SQL rows with these
+// columns or as serialized blobs, but the uniqueness rules in docs/go/login-v2.md ("What the server
+// stores") MUST be enforced by the database, not by read-then-write checks.
+//
+// Nothing here is a decryption capability. The only key material is opaque client ciphertext
+// (KeyringEnvelope, RootWrapper) and public WebAuthn credential keys. Proof secrets (OTP codes, bind
+// tickets, ceremony ids, nonces) are stored only as hashes.
+
+// One registered account. Created only by CreateAccount, together with its one keyring.
+message AccountRecord {
+  // Primary key. 33-byte compressed secp256r1 public key, validated as a curve point.
+  bytes account_id = 1;
+  int64 created_at_millis = 2;
+  int64 updated_at_millis = 3;
+  // The single keyring. Replaced only by compare-and-swap on keyring.revision.
+  KeyringEnvelope keyring = 4;
+}
+
+// A bound login method. Unique on (kind, subject) across ALL accounts: one subject maps to at most
+// one account, and is never moved or merged.
+message MethodRecord {
+  // Primary key. Random 16 bytes, assigned when the bind ticket was issued.
+  bytes method_id = 1;
+  // Indexed; foreign key to AccountRecord.
+  bytes account_id = 2;
+  MethodKind kind = 3;
+  // APPLE / GOOGLE: the verified `sub` (UTF-8). PHONE: the E.164 number (UTF-8). PASSKEY: the
+  // credential raw id. Never returned to clients, never logged, never used as a mail locator.
+  bytes subject = 4;
+  // MethodInfo.label (already redacted).
+  string label = 5;
+  int64 created_at_millis = 6;
+  int64 last_used_at_millis = 7;
+  // PASSKEY only.
+  PasskeyCredentialRecord passkey = 8;
+}
+
+// A verified WebAuthn credential. Public data only.
+message PasskeyCredentialRecord {
+  bytes credential_id = 1;
+  // COSE-encoded credential public key from the attested credential data.
+  bytes public_key = 2;
+  string attestation_type = 3;
+  bytes aaguid = 4;
+  // Last seen signature counter. 0 for most synced passkeys.
+  int64 sign_count = 5;
+  // The random WebAuthn user.id issued for this credential's registration (never the account id).
+  bytes user_handle = 6;
+  // Random 32-byte PRF input (PasskeyInfo.prf_salt). Not secret.
+  bytes prf_salt = 7;
+  bool backup_eligible = 8;
+  bool backup_state = 9;
+  repeated string transports = 10;
+}
+
+// One root wrapper. Unique on (account_id, unlock_id). A PASSKEY_PRF wrapper's unlock_id equals its
+// method_id, which makes it one wrapper per credential, and it is deleted with that method.
+message WrapperRecord {
+  bytes account_id = 1;
+  RootWrapper wrapper = 2;
+  int64 created_at_millis = 3;
+  int64 updated_at_millis = 4;
+}
+
+// An issued single-use nonce. Keyed by SHA-256(nonce), so the stored value cannot be replayed.
+message NonceRecord {
+  bytes nonce_hash = 1;
+  NoncePurpose purpose = 2;
+  int64 expiry_millis = 3;
+}
+
+// A pending phone challenge, keyed by the E.164 number (one live challenge per number; a new
+// start replaces the code but not the send counters).
+message PhoneChallengeRecord {
+  string phone_e164 = 1;
+  // HMAC-SHA256(salt, code). The code itself is never stored.
+  bytes code_hash = 2;
+  bytes salt = 3;
+  int64 expiry_millis = 4;
+  int32 attempts_remaining = 5;
+  // Send accounting for the per-number caps.
+  int64 last_sent_at_millis = 6;
+  int64 send_window_started_at_millis = 7;
+  int32 sends_in_window = 8;
+}
+
+// An issued bind ticket. Keyed by SHA-256(ticket). Carries the proven method so redemption needs no
+// second proof. Kept, not deleted, after redemption until expiry, so a retry by the same account is
+// answered from the recorded outcome instead of spending another proof.
+message BindTicketRecord {
+  bytes ticket_hash = 1;
+  MethodKind kind = 2;
+  bytes subject = 3;
+  // Pre-assigned MethodRecord.method_id for the binding this ticket creates.
+  bytes method_id = 4;
+  string label = 5;
+  // PASSKEY only: the verified credential awaiting binding.
+  PasskeyCredentialRecord passkey = 6;
+  int64 expiry_millis = 7;
+  // Set atomically on the first redemption attempt that reaches the transaction.
+  bytes consumed_by_account_id = 8;
+  LoginResult consumed_result = 9;
+  int64 consumed_at_millis = 10;
+}
+
+enum CeremonyType {
+  CEREMONY_TYPE_UNSPECIFIED = 0;
+  CEREMONY_TYPE_REGISTRATION = 1;
+  CEREMONY_TYPE_ASSERTION = 2;
+}
+
+// A pending WebAuthn ceremony. Keyed by SHA-256(ceremony_id). Single-use: deleted on the first
+// Finish, whatever its outcome.
+message PasskeyCeremonyRecord {
+  bytes ceremony_hash = 1;
+  CeremonyType type = 2;
+  // go-webauthn webauthn.SessionData as JSON (challenge, user id, allowed credentials, UV, expiry).
+  bytes session_data = 3;
+  // REGISTRATION only.
+  bytes user_handle = 4;
+  bytes prf_salt = 5;
+  string display_name = 6;
+  int64 expiry_millis = 7;
+}
+
+// A fixed-window rate-limit counter. `bucket` is a server-chosen key (global, per number, per
+// account); never a raw phone number (hash it).
+message RateLimitRecord {
+  bytes bucket = 1;
+  int64 window_started_at_millis = 2;
+  int32 count = 3;
+}

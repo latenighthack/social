@@ -27,6 +27,7 @@ go/
 Every feature is a `lockers.Extension` with per-dialect migrations (sqlite and postgres). Uniqueness is enforced in SQL. Deadlines use one-shot `Wake.Schedule` or a lazy expiry check, with no periodic sweeps.
 
 ## login.v2 (non-custodial)
+The wire contract and server/client rules are in `docs/go/login-v2.md`; it supersedes the summary below where they differ.
 - The server stores binding (provider, subject) → account_id, unique in the DB, with no auto-merge by email. It also stores opaque `WrappedKeyring` blobs (client-wrapped root; ciphertext only) bound to account, method, credential and version.
 - RPCs: RequestNonce; AuthenticateSocial (Apple/Google OIDC: iss/aud/sig/exp/nonce); StartPhoneCode/VerifyPhoneCode (E.164 normalize, single use, attempt and send caps); BeginPasskeyRegistration/FinishPasskeyRegistration; BeginPasskeyAssertion/FinishPasskeyAssertion (go-webauthn: challenge, RP ID, origin, UV, multi-credential, revoke); Bind (bind ticket plus a proof signed with the account key over the ticket, which counts as fresh authorization); ListMethods/RemoveMethod (refuse to remove the last method); PutWrappedKeyring/GetWrappedKeyring.
 - Login returns account_id, wrapped keyrings and a session proof. PRF output never reaches the server; serializers strip extension secrets. Login proofs and wrappers are never logged.
