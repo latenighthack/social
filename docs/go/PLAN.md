@@ -58,8 +58,12 @@ passkey and secret-storage adapters.
 Pending / external:
 - Owner-only reads (branch `go/owner-only`): `social.AccessPolicy` makes keyspaces 1, 2, 8, 10 (account
   room) owner-only on Go; `AccountKeySource`/`ProfileKeySource` are the connector's `RoomReadAuthority`;
-  S1 (c) asserts denial on Go. Needs a lockers release with the connector hook (local Fullhouse only).
-- `HostDeps.Owned` owner-routed wakes for expiry partitions — Lockers in progress.
+  S1 (c) asserts denial on Go. Merged. Needs a lockers release with the connector hook (local
+  Fullhouse `lockers 0.1.22-fh.40ddfb1dd68c829e2f41`); Fullhouse's own `LockersClient.create` needs
+  `readAuthority` to talk to Go; the connector has no cache-clear API for account switch yet.
+  Decisions (user): a new account is Ready only after its private room is locked; restore treats
+  PERMISSION_DENIED as "no account" (nothing is persisted on that path).
+- Done: login and content expiry run on `HostDeps.Owned`.
 - ktcrypto 0.1.1 (AES-GCM AAD, HMAC, HKDF, Node RNG): local Fullhouse only; needs external release.
   Until then build with `-PfhWorkspace=…/.fh-worktrees/ktcrypto-aead-hkdf/.fh/dependencies.json
   -Dmaven.repo.local=…/.fh/maven`.
