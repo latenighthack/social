@@ -30,3 +30,10 @@ paths, plus the `RemoteAssets` reserve → upload → finalize → resolve servi
 `blobtest` is the conformance suite every `BlobStore` runs. Reservation expiry is a single one-shot
 `Wake.Schedule`; there is no sweep loop. Never log request URLs or query strings for `/content`: they
 carry upload capabilities.
+
+## Public entry point
+
+`social.Extensions(ctx, social.Config{...})` (package `github.com/latenighthack/social/go/social`) returns
+only the selected features as `lockers.Extension`s. Consumers in other modules use this package and
+`socialtest`; everything under `internal/` is private. Rooms Join is custodial and must not be enabled
+for Slowpost.
