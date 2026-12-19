@@ -1,0 +1,47 @@
+# Social in Go — execution plan
+
+## Context
+Handoff 02: add a Go Social server that composes into the Go Lockers host (kitkit/go, `github.com/latenighthack/lockers/go/lockers`) and is embedded by slowpostd (03). The Kotlin server, KMP domain and UI stay as they are. The Kotlin Social server is small (about 2.4k LOC: login-core plus providers, rooms Join, remote-content). Accounts, profiles and contacts are client-side over lockers, so Go-side work there is parity tests against the Go Lockers host.
+
+Decisions (user, 2026-12-19):
+- New non-custodial `login.v2` proto, implemented in Go only. Kotlin keeps v1. KMP gets a v2 client.
+- Rooms Join is ported as-is for parity (custodial room key, encrypted at rest) and kept out of the Slowpost extension set.
+- This agent owns both Go and KMP (passkey platform adapters, keyring wrapping).
+- Code lives in `social/go`, module `github.com/latenighthack/social/go`, using `replace ../../kitkit/go` until lockers is tagged.
+
+## Layout
+```
+go/
+  gen/                 protoc-gen-go + go-grpc from existing proto/ (M mappings, protos untouched)
+  scripts/gen.sh
+  social/              PUBLIC: Extensions(cfg) []lockers.Extension, Config, feature selection
+  socialtest/          PUBLIC: in-process host helpers (lockerstest + fakes: OIDC issuer, SMS sink, WebAuthn authenticator)
+  internal/signing     SignedContent verify (labels 1–6), byte fixtures captured from Kotlin
+  internal/login       v2 core: bindings, challenges, nonces, wrapped-key records, rate limits
+  internal/login/{apple,google,phone,passkey}
+  internal/rooms       Join v1 port (atomic redeem, revoke, expiry, max uses)
+  internal/content     reserve/upload/finalize/get; BlobStore, UploadIssuer, DeliveryResolver
+  internal/content/{fs,s3,memblob}, delivery/{direct,cloudfront,signed}
+  cmd/socialtestd      standalone Lockers host + all Social extensions (for KMP JVM e2e tests)
+```
+Every feature is a `lockers.Extension` with per-dialect migrations (sqlite and postgres). Uniqueness is enforced in SQL. Deadlines use one-shot `Wake.Schedule` or a lazy expiry check, with no periodic sweeps.
+
+## login.v2 (non-custodial)
+- The server stores binding (provider, subject) → account_id, unique in the DB, with no auto-merge by email. It also stores opaque `WrappedKeyring` blobs (client-wrapped root; ciphertext only) bound to account, method, credential and version.
+- RPCs: RequestNonce; AuthenticateSocial (Apple/Google OIDC: iss/aud/sig/exp/nonce); StartPhoneCode/VerifyPhoneCode (E.164 normalize, single use, attempt and send caps); BeginPasskeyRegistration/FinishPasskeyRegistration; BeginPasskeyAssertion/FinishPasskeyAssertion (go-webauthn: challenge, RP ID, origin, UV, multi-credential, revoke); Bind (bind ticket plus a proof signed with the account key over the ticket, which counts as fresh authorization); ListMethods/RemoveMethod (refuse to remove the last method); PutWrappedKeyring/GetWrappedKeyring.
+- Login returns account_id, wrapped keyrings and a session proof. PRF output never reaches the server; serializers strip extension secrets. Login proofs and wrappers are never logged.
+
+## Waves
+- W0 (me): scaffold go/, gen.sh, gen/, go.mod with replace, commit to branch `go/social`.
+- W1 (parallel, worktrees):
+  - A, Opus: write the login.v2 proto and design doc, then the Go core, Apple/Google and phone.
+  - B, Sonnet: rooms Join port with parity tests from JoinServiceIntegrationTest / DurableInviteCodeStoreTest.
+  - C, Sonnet: content extension: legacy PUT/GET paths, plus reserve → direct PUT → finalize → GET, with fs/S3(minio-compatible)/memblob and delivery resolvers.
+  - D, Sonnet: signing verification plus Kotlin-captured byte fixtures; socialtest fakes; socialtestd.
+- W2: passkey Go (Opus) once A's proto lands; KMP login.v2 client, passkey adapters and keyring wrapping (Opus).
+- W3 (after Lockers L2): S1 parity, where the KMP JVM client against socialtestd creates an account and 2 profiles, a second device observes, and cross-account reads fail. Then S3/S4 large tests and S5 composition with slowpostd.
+
+## Verification
+- `cd go && go test -race ./... && go vet ./...` on memory, sqlite and postgres (ephemeral initdb).
+- Large tests: KMP JVM tests launch `socialtestd` (ktbuf Go) and run login, content and rooms flows, plus Fullhouse consumer regression for the Kotlin side.
+- Negative suites: replay, expiry, collisions, concurrent bind, last-method removal, duplicate finalize, overwrite after finalize, idle trace (zero wakeups after a 24h fake clock).
