@@ -201,4 +201,6 @@ project(":messages-view-demo-android").projectDir = file("messages/view/demo/and
 apply(from = "gradle/fh-workspace.settings.gradle")
 
 // Compiled documentation/DI contract, intentionally not published.
+include(":social-large-test") // JVM test support: run client tests against Kotlin or Go lockers servers
+project(":social-large-test").projectDir = file("testing/large")
 include(":bootstrap-example")

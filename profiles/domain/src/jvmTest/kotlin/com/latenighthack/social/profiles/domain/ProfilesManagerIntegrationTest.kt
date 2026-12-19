@@ -1,17 +1,14 @@
 package com.latenighthack.social.profiles.domain
 
-import com.latenighthack.ktbuf.test.server.runTestWithServer
+import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktstore.InMemoryKeyValueStoreDelegate
 import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.LockersClient
-import com.latenighthack.lockers.server.attachTestServices
-import com.latenighthack.lockers.server.rpcClient
 import com.latenighthack.social.account.domain.AccountKeySource
 import com.latenighthack.social.account.domain.AccountManager
 import com.latenighthack.social.account.domain.AccountManagerImpl
-import io.ktor.server.application.Application
 import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,7 +17,7 @@ class ProfilesManagerIntegrationTest {
 
     @Test(timeout = 30_000)
     fun `observing a profile ingests it into memory and the cache`() =
-        runTestWithServer(Application::attachTestServices) { server, _ ->
+        runSocialServerTest { server ->
             // Party A publishes a profile from their own account.
             val accountA = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
             val keySourceA = AccountKeySource(accountA)

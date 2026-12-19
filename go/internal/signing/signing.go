@@ -29,10 +29,12 @@ const (
 	LabelReadReceipt        int64 = 4
 	LabelTyping             int64 = 5
 	LabelDirectInvite       int64 = 6
+	// LabelAccountAuthorization signs login.v2 AccountAuthorization payloads (docs/go/login-v2.md §3).
+	LabelAccountAuthorization int64 = 7
 )
 
 // Labels lists every allocated label.
-var Labels = []int64{LabelProfileDisclosure, LabelRoomInfoDisclosure, LabelMessage, LabelReadReceipt, LabelTyping, LabelDirectInvite}
+var Labels = []int64{LabelProfileDisclosure, LabelRoomInfoDisclosure, LabelMessage, LabelReadReceipt, LabelTyping, LabelDirectInvite, LabelAccountAuthorization}
 
 const (
 	// KeyHashLength is the length of signer_key_hash: the first 16 bytes of sha256(compressed key).
