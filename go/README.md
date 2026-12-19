@@ -85,6 +85,11 @@ service upload; fake S3 with presigned upload; fake S3 behind a CDN base URL, wi
 the test as the CDN). They need RemoteAssets, so they are skipped under `jvmTest` and run under
 `jvmGoTest`/`jvmGoSqliteTest` (both part of `goLargeTest`).
 
+S4 relationships: `RelationshipsLargeTest` (`:avatars-domain`) covers photo replacement reaching online
+and offline contacts, owner-only watches, activity membership independent of contacts, blocking and
+key replacement; the photo tests are Go only, the rest also run under `jvmTest`. The model, decisions
+and gaps are in `docs/go/relationships.md`.
+
 ## Background work contract (clustered hosts)
 
 Expiry partitions (login `gc`, content `sweep`) use `HostDeps.Owned` through

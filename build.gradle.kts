@@ -70,7 +70,7 @@ plugins.withType<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsRootPlugin>
         "https://codeload.github.com/Kotlin/karma/tar.gz/239a8fc984584f0d96b1dd750e7a5e2c79da93a6"
 }
 
-// S1 large tests: the KMP client domain tests against the Go server (socialtestd).
+// S1/S3/S4 large tests: the KMP client domain tests against the Go server (socialtestd).
 // Run: ./gradlew goLargeTest -Psocial.goServer=true   (the same tests run on Kotlin via jvmTest)
 tasks.register("goLargeTest") {
     group = "verification"

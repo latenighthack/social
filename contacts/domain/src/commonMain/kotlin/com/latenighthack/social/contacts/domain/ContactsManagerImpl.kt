@@ -86,7 +86,7 @@ class ContactsManagerImpl(
 
     private suspend fun addOwned(profileId: ProfileId) {
         val now = Clock.System.now().toEpochMilliseconds()
-        contactsClient(requireLockers()).updateLocker(accountRoom(), lockerId(profileId)) { current ->
+        connectedClient().updateLocker(accountRoom(), lockerId(profileId)) { current ->
             ContactRecord(friend = ContactRecord.Friend(addedAtMillis = now), block = current.block)
         }
     }
@@ -94,7 +94,7 @@ class ContactsManagerImpl(
 
     private suspend fun blockOwned(profileId: ProfileId) {
         val now = Clock.System.now().toEpochMilliseconds()
-        contactsClient(requireLockers()).updateLocker(accountRoom(), lockerId(profileId)) { current ->
+        connectedClient().updateLocker(accountRoom(), lockerId(profileId)) { current ->
             ContactRecord(friend = current.friend, block = ContactRecord.Block(blockedAtMillis = now))
         }
     }
@@ -126,7 +126,7 @@ class ContactsManagerImpl(
         profileId: ProfileId,
         keep: (ContactRecord) -> ContactRecord,
     ) {
-        val client = contactsClient(requireLockers())
+        val client = connectedClient()
         val room = accountRoom()
         val id = lockerId(profileId)
         client.updateLocker(room, id) { keep(it) }
@@ -134,6 +134,13 @@ class ContactsManagerImpl(
 
     private suspend fun accountRoom(): RoomId =
         (account.lifecycle.first { it is AccountManager.Lifecycle.Ready } as AccountManager.Lifecycle.Ready).privateRoom
+
+    // A mutation first reads the current record. On a server with owner-only reads (Go) that read
+    // must carry an owner attestation, which the connector attaches only once its session is open;
+    // right after a restart the account is Ready while still offline, and an unattested read of the
+    // account room is denied. So mutations wait for the session.
+    private suspend fun connectedClient(): TypedLockerClient<ContactRecord> =
+        requireLockers().also { it.awaitConnected() }.let(::contactsClient)
 
     private fun requireLockers(): LockersClient = lockers ?: error("contacts requires start(lockers) first")
 
