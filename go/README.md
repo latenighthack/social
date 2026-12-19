@@ -20,3 +20,13 @@ cd go && go test -race ./... && go vet ./...
   then Go: `cd go && go test ./internal/signing`); normal runs only read them.
 - `socialtest` has the fake OIDC issuer, SMS sink and ktbuf unary client; `cmd/socialtestd` boots the
   host with the extensions listed in `register()` and prints `READY <addr>`.
+
+## Remote content (`internal/content`)
+
+`host.Extension` serving the legacy `RemoteContent.CreateContent` RPC with its `/content/{id}` PUT/GET
+paths, plus the `RemoteAssets` reserve → upload → finalize → resolve service
+(`remote-content/api/proto/remotecontent/v1/assets.proto`). Storage, upload and delivery are the
+`BlobStore`, `UploadIssuer` and `DeliveryResolver` contracts; see `content.Config` for the JSON shape.
+`blobtest` is the conformance suite every `BlobStore` runs. Reservation expiry is a single one-shot
+`Wake.Schedule`; there is no sweep loop. Never log request URLs or query strings for `/content`: they
+carry upload capabilities.
