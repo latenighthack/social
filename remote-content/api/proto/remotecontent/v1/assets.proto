@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package com.latenighthack.social.remotecontent.v1;
+
+option java_package = "com.latenighthack.social.remotecontent.v1";
+
+// Reserve -> upload -> finalize -> resolve lifecycle for opaque assets. It complements the legacy
+// RemoteContent.CreateContent flow in model.proto, which remains unchanged and keeps serving old
+// clients. Asset ids are random and opaque; they never encode names, profiles or recipients.
+
+message ReserveAssetRequest {
+  // Configured media class (for example avatar or postcard); empty selects the server default.
+  string media_class = 1;
+  // Variant label ([a-z0-9_-], up to 32 characters), for example original or thumb.
+  string variant = 2;
+  // Optional MIME type recorded for delivery. Only a fixed safe set is served inline.
+  string mime_type = 3;
+  // Exact size in bytes of the object that will be uploaded. Bounds the upload capability.
+  int64 size_bytes = 4;
+  // Optional SHA-256 of the exact uploaded bytes. It must be supplied here or at finalize.
+  bytes sha256 = 5;
+  // Optional existing asset id owned by the caller, to reserve a further variant of that asset.
+  string asset_id = 6;
+}
+
+message UploadHeader {
+  string name = 1;
+  string value = 2;
+}
+
+// A scoped, size-limited, expiring write capability. It is not valid for download. Treat the URL
+// as a secret: it must never be logged.
+message UploadCapability {
+  string url = 1;
+  string method = 2;
+  // Headers the uploader must send with the request.
+  repeated UploadHeader headers = 3;
+  int64 expires_at_millis = 4;
+  int64 max_bytes = 5;
+}
+
+message ReserveAssetResponse {
+  string asset_id = 1;
+  string variant = 2;
+  UploadCapability upload = 3;
+}
+
+message FinalizeAssetRequest {
+  string asset_id = 1;
+  string variant = 2;
+  // SHA-256 of the uploaded bytes when it was not bound at reserve.
+  bytes sha256 = 3;
+}
+
+message FinalizeAssetResponse {
+  string asset_id = 1;
+  string variant = 2;
+  int64 size_bytes = 3;
+  bytes sha256 = 4;
+}
+
+message ResolveAssetRequest {
+  string asset_id = 1;
+  string variant = 2;
+}
+
+message ResolveAssetResponse {
+  // Stable application URL, direct origin or CDN URL, or a signed URL, per the asset's binding.
+  string url = 1;
+  // Zero when the URL does not expire.
+  int64 expires_at_millis = 2;
+  string mime_type = 3;
+  int64 size_bytes = 4;
+  bytes sha256 = 5;
+}
+
+service RemoteAssets {
+  // Reserves an asset variant and returns an upload capability.
+  rpc ReserveAsset(ReserveAssetRequest) returns (ReserveAssetResponse);
+  // Verifies the uploaded bytes and pins them. Idempotent.
+  rpc FinalizeAsset(FinalizeAssetRequest) returns (FinalizeAssetResponse);
+  // Returns a delivery URL. Pending (unfinalized) assets are not resolvable.
+  rpc ResolveAsset(ResolveAssetRequest) returns (ResolveAssetResponse);
+}
