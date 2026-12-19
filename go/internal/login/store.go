@@ -70,13 +70,19 @@ type service struct {
 	deps    host.HostDeps
 	bound   bool
 	unsubGC func()
+	sched   host.WorkScheduler
 }
 
 func (s *service) start(ctx context.Context, deps host.HostDeps) error {
 	s.mu.Lock()
 	s.deps, s.bound = deps, true
-	s.unsubGC = deps.Wake.Subscribe(gcPartition, s.gc)
+	sched, recoverHere := host.OwnedScheduler(deps)
+	s.sched = sched
+	s.unsubGC = sched.Subscribe(gcPartition, s.gc)
 	s.mu.Unlock()
+	if !recoverHere {
+		return nil // the partition owner runs gc as recovery on acquisition
+	}
 	// Re-arm cleanup for rows left by an earlier process.
 	return s.armGC(ctx)
 }
@@ -231,7 +237,7 @@ func (s *service) allowGlobal(ctx context.Context, tx host.Tx) (bool, error) {
 // scheduleGC arms the one-shot cleanup for a row that expires at expiryMillis. The scheduler keeps
 // only the earliest pending deadline.
 func (s *service) scheduleGC(expiryMillis int64) {
-	s.deps.Wake.Schedule(gcPartition, time.UnixMilli(expiryMillis).Add(gcGrace))
+	s.sched.Schedule(gcPartition, time.UnixMilli(expiryMillis).Add(gcGrace))
 }
 
 // gcTables lists every table with an expiry, and the column holding its deadline.
@@ -260,7 +266,7 @@ func (s *service) gc(ctx context.Context) {
 	if err != nil {
 		s.log.Warn("login: cleanup failed", "error_type", errorType(err))
 		// Try again later rather than spinning on a deadline that has already passed.
-		s.deps.Wake.Schedule(gcPartition, s.now().Add(gcGrace))
+		s.sched.Schedule(gcPartition, s.now().Add(gcGrace))
 		return
 	}
 	if err := s.armGC(ctx); err != nil {

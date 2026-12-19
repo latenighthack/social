@@ -93,6 +93,7 @@ type Extension struct {
 	opts Options
 
 	deps    host.HostDeps
+	sched   host.WorkScheduler
 	db      db
 	cancel  func()
 	sweepMu sync.Mutex
@@ -197,8 +198,12 @@ func (e *Extension) Register(r host.Registrar) error {
 func (e *Extension) Start(ctx context.Context, deps host.HostDeps) error {
 	e.deps = deps
 	e.db = db{host: deps.DB, dialect: deps.Dialect}
-	e.cancel = deps.Wake.Subscribe(SweepPartition, func(ctx context.Context) { e.sweep(ctx) })
-	e.sweep(ctx)
+	sched, recoverHere := host.OwnedScheduler(deps)
+	e.sched = sched
+	e.cancel = sched.Subscribe(SweepPartition, func(ctx context.Context) { e.sweep(ctx) })
+	if recoverHere {
+		e.sweep(ctx)
+	}
 	return nil
 }
 
@@ -219,7 +224,7 @@ func (e *Extension) count(name, result string) {
 
 // armSweep schedules the one-shot wake for a reservation deadline.
 func (e *Extension) armSweep(expiresAtMs int64) {
-	e.deps.Wake.Schedule(SweepPartition, time.UnixMilli(expiresAtMs).Add(CleanupGrace))
+	e.sched.Schedule(SweepPartition, time.UnixMilli(expiresAtMs).Add(CleanupGrace))
 }
 
 // sweep cleans every row past its deadline (plus grace), then re-arms for the next deadline.
@@ -250,7 +255,7 @@ func (e *Extension) sweep(ctx context.Context) {
 		return
 	}
 	if failed { // one-shot retry, not a poll
-		e.deps.Wake.Schedule(SweepPartition, e.deps.Clock.Now().Add(sweepRetryDelay))
+		e.sched.Schedule(SweepPartition, e.deps.Clock.Now().Add(sweepRetryDelay))
 		return
 	}
 	if ms, ok, err := e.db.nextDeadline(ctx); err == nil && ok {

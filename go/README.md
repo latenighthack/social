@@ -71,8 +71,9 @@ If the `replace` to kitkit does not resolve, pass `-Psocial.go.modfile=<go.mod c
 
 ## Background work contract (clustered hosts)
 
-`HostDeps.Wake` is per-node: in a Lockers cluster every node runs its own subscriptions and timers.
-Every extension wake handler must therefore be idempotent (single transaction, `SELECT … FOR UPDATE`
-on Postgres, idempotent deletes) and re-arm its deadlines from durable state in `Start`. Once
-Lockers ships `HostDeps.Owned` (owner-routed, same interface), expiry partitions move to it; handlers
-stay idempotent because a takeover can overlap a slow handler on the deposed node by up to the lease.
+Expiry partitions (login `gc`, content `sweep`) use `HostDeps.Owned` through
+`host.OwnedScheduler`: on a cluster the handler runs only on the partition owner and runs once as
+recovery when a node acquires the partition, so `Start` does not recover locally; on a standalone
+host `Owned` is the same scheduler as `Wake` and `Start` recovers. `HostDeps.Wake` stays per-node.
+Every handler is still idempotent (one transaction, `SELECT … FOR UPDATE` on Postgres, idempotent
+deletes): a frozen deposed owner can finish a handler it already started.
