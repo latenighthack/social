@@ -51,13 +51,14 @@ class GoServerProcess private constructor(private val process: Process, val host
         /**
          * Launches socialtestd. With SQLite storage a fresh temp database file is used unless
          * [sqliteFile] is given; [addr] pins the listen address (for a restart on the same port).
+         * [args] are extra socialtestd flags (for example `-login -fake-oidc -sms-sink`).
          */
-        fun start(addr: String = "127.0.0.1:0", sqliteFile: File? = null): GoServerProcess {
+        fun start(addr: String = "127.0.0.1:0", sqliteFile: File? = null, args: List<String> = emptyList()): GoServerProcess {
             val bin = binary
             val db = if (sqlite) sqliteFile ?: File.createTempFile("socialtestd", ".db").also { it.deleteOnExit() } else null
             val logDir = File(buildDir, "logs").also { it.mkdirs() }
             val log = File(logDir, "socialtestd-${System.nanoTime()}.log")
-            val process = ProcessBuilder(listOfNotNull(bin.path, "-addr", addr) + (db?.let { listOf("-sqlite", it.path) } ?: emptyList()))
+            val process = ProcessBuilder(listOfNotNull(bin.path, "-addr", addr) + (db?.let { listOf("-sqlite", it.path) } ?: emptyList()) + args)
                 .redirectError(ProcessBuilder.Redirect.to(log))
                 .start()
             val ready = CompletableFuture<String>()

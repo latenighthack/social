@@ -49,7 +49,6 @@ import com.latenighthack.social.login.v2.toByteArray
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
-private const val OK = 0
 private typealias R = LoginResult
 
 /**
@@ -149,9 +148,9 @@ class FakeLoginServer(val audience: String = "login.v2:test") : LoginService {
         val ticket = tickets[request.bindTicket.sha256Hex()] ?: return CreateAccountResponse(result = R.LOGIN_RESULT_INVALID)
         if (ticket.consumedBy != null) return CreateAccountResponse(result = R.LOGIN_RESULT_INVALID)
         if (accounts.containsKey(accountId)) return CreateAccountResponse(result = R.LOGIN_RESULT_ACCOUNT_EXISTS)
-        val keyring = operation.keyring
-        if (keyring == null || keyring.revision != 1L || keyring.rootGeneration != 1 || keyring.formatVersion != 1 ||
-            !validWrappers(operation.wrappers, 1, setOf(ticket.pending.methodId.hex()))) {
+        val keyring = operation.keyring ?: return CreateAccountResponse(result = R.LOGIN_RESULT_INVALID)
+        val firstEnvelope = keyring.revision == 1L && keyring.rootGeneration == 1 && keyring.formatVersion == 1
+        if (!firstEnvelope || !validWrappers(operation.wrappers, 1, setOf(ticket.pending.methodId.hex()))) {
             return CreateAccountResponse(result = R.LOGIN_RESULT_INVALID)
         }
         val existing = methods.firstOrNull { it.kind == ticket.kind && it.subject == ticket.subject }

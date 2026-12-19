@@ -1,5 +1,7 @@
 plugins {
     id("social.kmp-library")
+    // jvmGoTest: LoginV2GoLargeTest against the Go socialtestd (opt-in, like the S1 large tests).
+    id("social.go-large-test")
 }
 
 kotlin {
@@ -23,13 +25,17 @@ kotlin {
             }
         }
         val commonTest by getting {
+            // The fake server and platform, shared with login-v2-usecase's tests.
+            kotlin.srcDir("src/testFixtures/kotlin")
             dependencies {
+                implementation(projects.socialCommonDomain)
                 implementation(kotlin("test"))
                 implementation(libs.coroutines.test)
             }
         }
         val jvmTest by getting {
             dependencies {
+                implementation(projects.socialLargeTest)
                 implementation(libs.ktbuf.rpc)
             }
         }

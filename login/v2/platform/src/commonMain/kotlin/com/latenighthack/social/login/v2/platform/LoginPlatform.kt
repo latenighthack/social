@@ -22,13 +22,16 @@ interface LoginPlatform {
      */
     suspend fun assertPasskey(optionsJson: String, prfInput: ByteArray): PasskeyCredential
 
-    /** The secret stored under [name], or null if there is none on this device or ecosystem. */
+    /**
+     * The secret stored under [name], or null if there is none on this device or ecosystem. The caller
+     * owns (and wipes) the returned array, so return a fresh copy.
+     */
     suspend fun readSecret(name: String): ByteArray?
 
     /**
      * Store [value] under [name], replacing any earlier value. [storage] is the protection asked for;
      * the result is what the platform actually provides, or null if this platform cannot store
-     * secrets (a browser).
+     * secrets (a browser). The caller wipes [value] afterwards, so keep a copy, not the array.
      */
     suspend fun writeSecret(name: String, value: ByteArray, storage: SecretStorage): SecretStorage?
 

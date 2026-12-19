@@ -1,0 +1,10 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues></ManuallySuppressedIssues>
+  <CurrentIssues>
+    <ID>TooManyFunctions:FakeLoginServer.kt$FakeLoginServer : LoginService</ID>
+    <ID>TooManyFunctions:LoginV2Crypto.kt$com.latenighthack.social.login.v2.domain.LoginV2Crypto.kt</ID>
+    <ID>TooManyFunctions:LoginV2Manager.kt$LoginV2Manager : DomainLifecycle</ID>
+    <ID>TooManyFunctions:LoginV2ManagerImpl.kt$LoginV2ManagerImpl : LoginV2Manager</ID>
+  </CurrentIssues>
+</SmellBaseline>

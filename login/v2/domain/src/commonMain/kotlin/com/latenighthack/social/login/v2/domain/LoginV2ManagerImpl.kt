@@ -91,7 +91,8 @@ class LoginV2ManagerImpl(
     private val mutex = Mutex()
     private val mutableState = MutableStateFlow<State>(State.NoAccount)
     override val state: StateFlow<State> = mutableState.asStateFlow()
-    private var session: Session? = null
+    internal var session: Session? = null
+        private set
 
     override suspend fun prepare() = mutex.withLock {
         val stored = keyValueStore.get(WRAPPED_KEYRING_KEY, WrappedKeyring.Companion::fromByteArray)
@@ -371,12 +372,9 @@ class LoginV2ManagerImpl(
         val prf = credential.prf
         try {
             val response = login.finishPasskeyAssertion(FinishPasskeyAssertionRequest(ceremonyId = begin.ceremonyId, credentialJson = sendable(credential)))
-            val proven = response.method
             val sameAccount = response.keyring?.accountId?.contentEquals(current.accountId) == true
-            if (prf == null || response.result != LoginResult.LOGIN_RESULT_OK || proven == null || !sameAccount ||
-                !proven.methodId.contentEquals(method.methodId)) {
-                return false
-            }
+            val sameMethod = response.method?.methodId?.contentEquals(method.methodId) == true
+            if (prf == null || response.result != LoginResult.LOGIN_RESULT_OK || !sameAccount || !sameMethod) return false
             return putWrappers(listOf(passkeyWrapper(prf, current.accountId, method, current.root, current.rootGeneration)))
         } finally {
             prf?.wipe()
