@@ -37,3 +37,16 @@ carry upload capabilities.
 only the selected features as `lockers.Extension`s. Consumers in other modules use this package and
 `socialtest`; everything under `internal/` is private. Rooms Join is custodial and must not be enabled
 for Slowpost.
+
+## Large tests (KMP client against Go)
+
+`FoundationLargeTest` and the existing account/profiles integration tests run their unchanged bodies on
+the in-process Kotlin server (`jvmTest`) and on `socialtestd` (`jvmGoTest` on memory, `jvmGoSqliteTest`
+on a file-backed SQLite store). The fixture is `:social-large-test`; it builds `socialtestd` from `go/`.
+
+```sh
+./gradlew :account-domain:jvmTest :profiles-domain:jvmTest      # Kotlin server
+./gradlew goLargeTest -Psocial.goServer=true                    # Go: memory + SQLite (or SOCIAL_GO_SERVER=1)
+```
+
+If the `replace` to kitkit does not resolve, pass `-Psocial.go.modfile=<go.mod copy with an absolute replace>`.

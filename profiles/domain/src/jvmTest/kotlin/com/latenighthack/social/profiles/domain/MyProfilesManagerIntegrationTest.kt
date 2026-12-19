@@ -1,13 +1,11 @@
 package com.latenighthack.social.profiles.domain
 
-import com.latenighthack.ktbuf.test.server.runTestWithServer
+import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktstore.InMemoryKeyValueStoreDelegate
 import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.LockersClient
-import com.latenighthack.lockers.server.attachTestServices
-import com.latenighthack.lockers.server.rpcClient
 import com.latenighthack.social.account.domain.AccountKeySource
 import com.latenighthack.social.account.domain.AccountManager
 import com.latenighthack.social.account.domain.AccountManagerImpl
@@ -15,7 +13,6 @@ import com.latenighthack.social.profiles.v1.Profile
 import com.latenighthack.social.profiles.v1.ProfileSource
 import com.latenighthack.social.profiles.v1.fromByteArray
 import com.latenighthack.social.profiles.v1.toByteArray
-import io.ktor.server.application.Application
 import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -26,7 +23,7 @@ class MyProfilesManagerIntegrationTest {
 
     @Test(timeout = 30_000)
     fun `create profile stores a source, writes a signed disclosure, and reloads`() =
-        runTestWithServer(Application::attachTestServices) { server, _ ->
+        runSocialServerTest { server ->
             val accountStore = KeyValueStore(InMemoryKeyValueStoreDelegate())
             val account = AccountManagerImpl(accountStore)
             val accountKeySource = AccountKeySource(account)

@@ -6,21 +6,18 @@ import com.latenighthack.ktbuf.net.RpcResponse
 import com.latenighthack.ktbuf.net.RpcResponseException
 import com.latenighthack.ktbuf.net.RpcServerStream
 import com.latenighthack.ktbuf.proto.Codes
-import com.latenighthack.ktbuf.test.server.runTestWithServer
+import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktstore.InMemoryKeyValueStoreDelegate
 import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.LockerWriteException
 import com.latenighthack.lockers.connector.LockersClient
-import com.latenighthack.lockers.server.attachTestServices
-import com.latenighthack.lockers.server.rpcClient
 import com.latenighthack.social.account.domain.AccountManager.Lifecycle
 import com.latenighthack.social.account.v1.AccountState
 import com.latenighthack.social.account.v1.copy
 import com.latenighthack.social.account.v1.fromByteArray
 import com.latenighthack.social.account.v1.toByteArray
-import io.ktor.server.application.Application
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlin.test.Test
@@ -48,7 +45,7 @@ class AccountManagerIntegrationTest {
 
     @Test(timeout = 30_000)
     fun `a present key reaches Ready without a connection`() =
-        runTestWithServer(Application::attachTestServices) { _, _ ->
+        runSocialServerTest { _ ->
             val manager = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
             val keySource = AccountKeySource(manager)
             val lockers = LockersClient.create(
@@ -74,7 +71,7 @@ class AccountManagerIntegrationTest {
 
     @Test(timeout = 30_000)
     fun `create account locks the private room, mirrors the session id, and rejects strangers`() =
-        runTestWithServer(Application::attachTestServices) { server, _ ->
+        runSocialServerTest { server ->
             // manager → keySource(manager) → client(keySource) → manager.start(client). No cycle.
             val manager = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
             val keySource = AccountKeySource(manager)
