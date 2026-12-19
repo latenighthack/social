@@ -47,9 +47,10 @@ interface SocialTestServer {
 /**
  * Runs [block] against a fresh, empty server: the in-process Kotlin lockers server (default), or a
  * freshly launched Go `socialtestd` when [ServerKind.selected] is [ServerKind.GO]. Call this in
- * place of `runTestWithServer(Application::attachTestServices)`.
+ * place of `runTestWithServer(Application::attachTestServices)`. [goArgs] are extra socialtestd
+ * flags (for example the content adapter); the Kotlin server ignores them.
  */
-fun runSocialServerTest(block: suspend CoroutineScope.(SocialTestServer) -> Unit) {
+fun runSocialServerTest(goArgs: List<String> = emptyList(), block: suspend CoroutineScope.(SocialTestServer) -> Unit) {
     when (ServerKind.selected) {
         ServerKind.KOTLIN -> runTestWithServer(Application::attachTestServices) { server, _ ->
             block(object : SocialTestServer {
@@ -60,7 +61,7 @@ fun runSocialServerTest(block: suspend CoroutineScope.(SocialTestServer) -> Unit
             })
         }
         ServerKind.GO -> {
-            var process = GoServerProcess.start()
+            var process = GoServerProcess.start(args = goArgs)
             try {
                 runTest {
                     block(object : SocialTestServer {
@@ -71,7 +72,7 @@ fun runSocialServerTest(block: suspend CoroutineScope.(SocialTestServer) -> Unit
                             check(canRestart) { "restart needs -Dsocial.go.storage=sqlite" }
                             val previous = process
                             previous.stop()
-                            process = GoServerProcess.start(addr = previous.hostPort, sqliteFile = previous.sqliteFile)
+                            process = GoServerProcess.start(addr = previous.hostPort, sqliteFile = previous.sqliteFile, args = previous.args)
                         }
                     })
                 }

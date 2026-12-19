@@ -9,15 +9,27 @@ import com.latenighthack.social.observability.*
 import com.latenighthack.ktbuf.net.RpcClient
 import com.latenighthack.social.remotecontent.v1.ContentId
 import com.latenighthack.social.remotecontent.v1.CreateContentRequest
+import com.latenighthack.social.remotecontent.v1.FinalizeAssetRequest
+import com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse
+import com.latenighthack.social.remotecontent.v1.RemoteAssetsServiceRpc
 import com.latenighthack.social.remotecontent.v1.RemoteContentServiceRpc
+import com.latenighthack.social.remotecontent.v1.ReserveAssetRequest
+import com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
+import com.latenighthack.social.remotecontent.v1.ResolveAssetRequest
+import com.latenighthack.social.remotecontent.v1.ResolveAssetResponse
+import com.latenighthack.social.remotecontent.v1.UploadCapability
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.plugins.onDownload
 import io.ktor.client.plugins.onUpload
 import io.ktor.client.request.prepareGet
+import io.ktor.client.request.header
 import io.ktor.client.request.put
+import io.ktor.client.request.request
 import io.ktor.client.request.setBody
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readRemaining
 import kotlinx.io.readByteArray
@@ -66,6 +78,25 @@ interface RemoteContentClient {
 
     /** Convenience: create then upload in one call; returns the id and download URL. */
     suspend fun upload(bytes: ByteArray, mimeType: String?): CreatedContent
+
+    /**
+     * RemoteAssets: reserves [variant] of an asset in [mediaClass] for exactly [sizeBytes] bytes and
+     * returns its opaque id with a scoped, expiring upload capability. Pass [assetId] to add a variant
+     * to an asset this caller reserved. No MIME type is sent: the bytes are opaque ciphertext.
+     */
+    suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, assetId: String? = null): ReserveAssetResponse
+
+    /**
+     * Sends [bytes] to a reserved capability (a service URL or a presigned store URL) with the
+     * method and headers it names. Progress is observable with [watchUpload] on its URL.
+     */
+    suspend fun putAsset(upload: UploadCapability, bytes: ByteArray)
+
+    /** Verifies and pins the uploaded bytes against [sha256]. Idempotent for the same digest. */
+    suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray): FinalizeAssetResponse
+
+    /** The delivery URL of a finalized variant (application, CDN or signed URL) and its digest. */
+    suspend fun resolveAsset(assetId: String, variant: String): ResolveAssetResponse
 
     /**
      * Live progress of the upload to [uploadUrl]: emits as bytes move and retains the latest value.
@@ -142,7 +173,54 @@ class RemoteContentClientImpl(
         }) }
 
 
+    override suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, assetId: String?): ReserveAssetResponse =
+        socialTelemetry.measure("remote_content", "reserveAsset") {
+            assets.reserveAsset(ReserveAssetRequest {
+                this.mediaClass = mediaClass
+                this.variant = variant
+                this.sizeBytes = sizeBytes
+                this.assetId = assetId.orEmpty()
+            })
+        }
+
+    override suspend fun putAsset(upload: UploadCapability, bytes: ByteArray): Unit =
+        socialTelemetry.measure("remote_content", "putAsset") { observer.measure("content_upload", bytes.size.toLong()) {
+            require(bytes.size <= MAX_TRANSFER_BYTES) { "upload exceeds 16 MiB" }
+            withTimeout(30_000) { transfers.withPermit {
+                httpClient.request(upload.url) {
+                    method = HttpMethod.parse(upload.method.ifEmpty { "PUT" })
+                    expectSuccess = true
+                    // The engine derives Host and Content-Length from the URL and the body.
+                    upload.headers.filterNot { it.name.equals(HttpHeaders.Host, true) || it.name.equals(HttpHeaders.ContentLength, true) }
+                        .forEach { header(it.name, it.value) }
+                    setBody(bytes)
+                    onUpload { sent, total ->
+                        uploads.update { (it + (upload.url to TransferProgress(sent, total ?: bytes.size.toLong()))).entries.toList().takeLast(256).associate { it.toPair() } }
+                    }
+                }
+            } }
+            Unit
+        } }
+
+    override suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray): FinalizeAssetResponse =
+        socialTelemetry.measure("remote_content", "finalizeAsset") {
+            assets.finalizeAsset(FinalizeAssetRequest {
+                this.assetId = assetId
+                this.variant = variant
+                this.sha256 = sha256
+            })
+        }
+
+    override suspend fun resolveAsset(assetId: String, variant: String): ResolveAssetResponse =
+        socialTelemetry.measure("remote_content", "resolveAsset") {
+            assets.resolveAsset(ResolveAssetRequest {
+                this.assetId = assetId
+                this.variant = variant
+            })
+        }
+
     private val rpc = RemoteContentServiceRpc(rpcClient)
+    private val assets = RemoteAssetsServiceRpc(rpcClient)
 
     private val uploads = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     private val downloads = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())

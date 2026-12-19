@@ -6,7 +6,9 @@ kotlin {
     sourceSets {
         val commonMain by getting {
             dependencies {
-                // The durable uploader that mints the URL and transfers the bytes.
+                // AvatarsManager encrypts, uploads and discloses the user's avatar.
+                api(projects.avatarsDomain)
+                // The durable uploader that mints the URL and transfers room avatar bytes.
                 implementation(projects.remoteContentDomain)
                 // MyProfilesManager + Profile avatar disclosure builder; ProfileId reaches the API.
                 api(projects.profilesDomain)

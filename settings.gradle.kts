@@ -153,9 +153,11 @@ project(":remote-content-domain").projectDir = file("remote-content/domain")
 include(":remote-content-service") // plugins { id("social.jvm-service") } — ContentStore + gRPC impl + HTTP routes + extension
 project(":remote-content-service").projectDir = file("remote-content/service")
 
-// avatars: upload a chosen photo and bind its download URL onto the user's profile or a room they
-// belong to. Orchestration only — the durable uploader lives in remote-content-domain and the URL
-// rides an avatar disclosure on the existing Profile / RoomInfo.
+// avatars: profile photos. avatars-domain encrypts each variant on device and uploads the ciphertext
+// as a RemoteAssets asset; the locators and keys ride the profile's signed avatar disclosure. The use
+// cases bind a photo onto the user's profile (encrypted) or a room they belong to (legacy URL).
+include(":avatars-domain")   // plugins { id("social.kmp-library") } — AvatarsManager: encrypt, upload, publish, decrypt
+project(":avatars-domain").projectDir = file("avatars/domain")
 include(":avatars-usecase")  // plugins { id("social.kmp-library") } — set my / room avatar use cases
 project(":avatars-usecase").projectDir = file("avatars/usecase")
 

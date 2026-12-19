@@ -19,4 +19,6 @@ dependencies {
     api(libs.ktor.server.websockets)
     api(libs.lockers.server)
     api(libs.lockers.server.test)
+    // Assume: content tests skip on the Kotlin server, which has no RemoteAssets service.
+    api(libs.junit)
 }

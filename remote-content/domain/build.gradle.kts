@@ -1,5 +1,6 @@
 plugins {
     id("social.kmp-library")
+    id("social.go-large-test")
 }
 
 kotlin {
@@ -34,6 +35,8 @@ kotlin {
                 implementation(libs.ktor.server.core)
                 implementation(libs.ktor.server.cio)
                 implementation(libs.ktor.client.cio)
+                // RemoteAssetsLargeTest: the KMP client against socialtestd's content adapters.
+                implementation(projects.socialLargeTest)
             }
         }
     }
