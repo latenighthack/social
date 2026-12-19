@@ -122,6 +122,16 @@ project(":login-google-usecase").projectDir = file("login/google/usecase")
 include(":login-google-service") // id("social.jvm-service") — Google id-token verifier (SPI)
 project(":login-google-service").projectDir = file("login/google/service")
 
+// login.v2: non-custodial login (docs/go/login-v2.md). Login returns ciphertext only; the client
+// unwraps one random root locally (platform secret or passkey PRF) to open the account's single
+// keyring. Lives beside v1, which is untouched. The wire is login/v2 in login-core-api.
+include(":login-v2-platform") // id("social.kmp-library") — LoginPlatform: passkeys (PRF) + platform-secret storage
+project(":login-v2-platform").projectDir = file("login/v2/platform")
+include(":login-v2-domain")   // id("social.kmp-library") — LoginV2Manager: root/keyring crypto over the v2 stubs
+project(":login-v2-domain").projectDir = file("login/v2/domain")
+include(":login-v2-usecase")  // id("social.kmp-library") — create account / sign in (account switching)
+project(":login-v2-usecase").projectDir = file("login/v2/usecase")
+
 include(":login-email-usecase")  // id("social.kmp-library") — request / complete magic-link use cases
 project(":login-email-usecase").projectDir = file("login/email/usecase")
 include(":login-email-service")  // id("social.jvm-service") — SMTP / SendGrid / console senders (SPI)
