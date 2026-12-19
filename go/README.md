@@ -68,3 +68,11 @@ on a file-backed SQLite store). The fixture is `:social-large-test`; it builds `
 ```
 
 If the `replace` to kitkit does not resolve, pass `-Psocial.go.modfile=<go.mod copy with an absolute replace>`.
+
+## Background work contract (clustered hosts)
+
+`HostDeps.Wake` is per-node: in a Lockers cluster every node runs its own subscriptions and timers.
+Every extension wake handler must therefore be idempotent (single transaction, `SELECT … FOR UPDATE`
+on Postgres, idempotent deletes) and re-arm its deadlines from durable state in `Start`. Once
+Lockers ships `HostDeps.Owned` (owner-routed, same interface), expiry partitions move to it; handlers
+stay idempotent because a takeover can overlap a slow handler on the deposed node by up to the lease.
