@@ -10,3 +10,13 @@ Go server support for Social, composed as extensions of the Lockers Go host. See
 ```sh
 cd go && go test -race ./... && go vet ./...
 ```
+
+## Remote content (`internal/content`)
+
+`host.Extension` serving the legacy `RemoteContent.CreateContent` RPC with its `/content/{id}` PUT/GET
+paths, plus the `RemoteAssets` reserve → upload → finalize → resolve service
+(`remote-content/api/proto/remotecontent/v1/assets.proto`). Storage, upload and delivery are the
+`BlobStore`, `UploadIssuer` and `DeliveryResolver` contracts; see `content.Config` for the JSON shape.
+`blobtest` is the conformance suite every `BlobStore` runs. Reservation expiry is a single one-shot
+`Wake.Schedule`; there is no sweep loop. Never log request URLs or query strings for `/content`: they
+carry upload capabilities.
