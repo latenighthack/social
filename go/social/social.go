@@ -5,8 +5,9 @@
 //	exts, err := social.Extensions(ctx, social.Config{Content: &social.ContentConfig{...}})
 //	for _, e := range exts { host.Register(e) }
 //
-// Only configured features are returned. Rooms Join is custodial (the server holds group keys) and
-// must stay unset in Slowpost deployments.
+// Only configured features are returned, plus Social's owner-only read policy (AccessPolicy), which
+// is always registered. Rooms Join is custodial (the server holds group keys) and must stay unset in
+// Slowpost deployments.
 package social
 
 import (
@@ -83,9 +84,10 @@ type Config struct {
 	Clock interface{ Now() time.Time }
 }
 
-// Extensions validates cfg and returns the selected extensions in registration order.
+// Extensions validates cfg and returns the selected extensions in registration order. The first is
+// always the owner-only read policy (AccessPolicy), whatever features are selected.
 func Extensions(ctx context.Context, cfg Config) ([]lockers.Extension, error) {
-	var out []lockers.Extension
+	out := []lockers.Extension{accessExtension{}}
 	clock := cfg.Clock
 	if clock == nil {
 		clock = lockers.SystemClock{}

@@ -67,9 +67,10 @@ interface AccountManager : com.latenighthack.social.runtime.AccountSession {
         data object Connecting : Lifecycle
 
         /**
-         * A key exists; account id and private room are derived locally, so this is emitted with
-         * or without a connection (cached state serves reads offline). The private room's
-         * server-side lock/init runs on the first connected tick.
+         * A key exists; account id and private room are derived locally, so a persisted or
+         * restored identity is emitted with or without a connection (cached state serves reads
+         * offline). The private room's server-side lock/init runs on the first connected tick; a
+         * newly created identity, whose room does not exist yet, is Ready only once that succeeds.
          */
         data class Ready(val accountId: ByteArray, val privateRoom: RoomId) : Lifecycle
 

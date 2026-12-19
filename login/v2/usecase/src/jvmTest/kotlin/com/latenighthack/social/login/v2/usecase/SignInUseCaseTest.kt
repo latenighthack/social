@@ -87,6 +87,7 @@ class SignInUseCaseTest {
             keySource = keySource,
             appVersion = Version(0, 0, 1),
             lockKeySource = keySource,
+            readAuthority = keySource,
         )
         return Device(account, lockers)
     }

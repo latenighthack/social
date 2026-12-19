@@ -4,9 +4,11 @@ import com.latenighthack.ktbuf.net.RpcClient
 import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.connector.LockKeySource
+import com.latenighthack.lockers.connector.RoomReadAuthority
 import com.latenighthack.social.account.domain.AccountManager
 import com.latenighthack.social.account.domain.AccountProviders
 import com.latenighthack.social.profiles.domain.MyProfilesManager
+import com.latenighthack.social.profiles.domain.ProfileKeySource
 import com.latenighthack.social.profiles.domain.ProfilesProviders
 import com.latenighthack.social.rooms.domain.RoomsManager
 import com.latenighthack.social.rooms.domain.RoomsKeySource
@@ -36,11 +38,16 @@ abstract class SocialComponent(
     @Provides
     fun lockKeySource(rooms: RoomsKeySource): LockKeySource = rooms
 
+    /** Owner-read proofs for the Go server's owner-only keyspaces (account room, profile content). */
+    @Provides
+    fun readAuthority(profiles: ProfileKeySource): RoomReadAuthority = profiles
+
     abstract val account: AccountManager
     abstract val profiles: MyProfilesManager
     abstract val rooms: RoomsManager
     abstract val lifecycles: Set<DomainLifecycle>
     abstract val tasks: SocialTaskScope
     abstract val lockKeySource: LockKeySource
+    abstract val readAuthority: RoomReadAuthority
     abstract val authenticationKeySource: com.latenighthack.lockers.connector.AuthenticationKeySource
 }

@@ -25,8 +25,8 @@ func TestExtensionsComposeOnLockersHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(exts) != 2 {
-		t.Fatalf("want 2 extensions, got %d", len(exts))
+	if len(exts) != 3 {
+		t.Fatalf("want 3 extensions, got %d", len(exts))
 	}
 	opts := []lockerstest.Option{}
 	for _, e := range exts {
@@ -35,9 +35,9 @@ func TestExtensionsComposeOnLockersHost(t *testing.T) {
 	lockerstest.Start(t, opts...)
 }
 
-func TestNothingSelectedRegistersNothing(t *testing.T) {
+func TestNothingSelectedRegistersOnlyTheAccessPolicy(t *testing.T) {
 	exts, err := social.Extensions(context.Background(), social.Config{})
-	if err != nil || len(exts) != 0 {
+	if err != nil || len(exts) != 1 {
 		t.Fatalf("exts=%d err=%v", len(exts), err)
 	}
 }
@@ -61,10 +61,10 @@ func TestLoginComposesOnLockersHost(t *testing.T) {
 			Passkey:         &social.LoginPasskeyConfig{RPID: "localhost", Origins: []string{"https://localhost"}},
 		},
 	})
-	if err != nil || len(exts) != 1 {
+	if err != nil || len(exts) != 2 {
 		t.Fatalf("exts=%d err=%v", len(exts), err)
 	}
-	srv := lockerstest.Start(t, lockerstest.WithExtension(exts[0]))
+	srv := lockerstest.Start(t, lockerstest.WithExtension(exts[0]), lockerstest.WithExtension(exts[1]))
 	c := socialtest.NewClient(srv.URL)
 	const svc = "com.latenighthack.social.login.v2.Login/"
 	ctx := context.Background()

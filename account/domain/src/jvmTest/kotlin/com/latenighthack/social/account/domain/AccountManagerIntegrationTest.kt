@@ -6,6 +6,7 @@ import com.latenighthack.ktbuf.net.RpcResponse
 import com.latenighthack.ktbuf.net.RpcResponseException
 import com.latenighthack.ktbuf.net.RpcServerStream
 import com.latenighthack.ktbuf.proto.Codes
+import com.latenighthack.social.largetest.ServerKind
 import com.latenighthack.social.largetest.runSocialServerTest
 import com.latenighthack.ktstore.InMemoryKeyValueStoreDelegate
 import com.latenighthack.ktstore.Database
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -46,7 +48,10 @@ class AccountManagerIntegrationTest {
     @Test(timeout = 30_000)
     fun `a present key reaches Ready without a connection`() =
         runSocialServerTest { _ ->
-            val manager = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
+            // A persisted identity (a new one is Ready only once its private room is locked online).
+            val store = KeyValueStore(InMemoryKeyValueStoreDelegate())
+            val accountId = AccountManagerImpl(store).createAccount()
+            val manager = AccountManagerImpl(store)
             val keySource = AccountKeySource(manager)
             val lockers = LockersClient.create(
                 rpcClient = OfflineRpcClient(),
@@ -55,13 +60,13 @@ class AccountManagerIntegrationTest {
                 keySource = keySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = keySource,
+                readAuthority = keySource,
             )
             manager.start(lockers)
-            manager.createAccount()
 
             // Ready arrives without a connection, carrying the locally derived ids.
             val ready = manager.lifecycle.first { it is Lifecycle.Ready } as Lifecycle.Ready
-            assertTrue(ready.accountId.isNotEmpty())
+            assertTrue(ready.accountId.contentEquals(accountId))
             assertTrue(ready.privateRoom.rawValue.isNotEmpty())
             assertFalse(lockers.isConnected.first())
 
@@ -82,6 +87,7 @@ class AccountManagerIntegrationTest {
                 keySource = keySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = keySource,
+                readAuthority = keySource,
             )
             manager.start(lockers)
 
@@ -117,6 +123,7 @@ class AccountManagerIntegrationTest {
                 keySource = strangerKeySource,
                 appVersion = Version(0, 0, 1),
                 lockKeySource = strangerKeySource,
+                readAuthority = strangerKeySource,
             )
             stranger.createAccount()
             strangerLockers.awaitConnected()
@@ -124,8 +131,16 @@ class AccountManagerIntegrationTest {
                 AccountKeyspaces.ACCOUNT_STATE, AccountState::toByteArray, AccountState.Companion::fromByteArray,
             )
             strangerClient.subscribeToRoom(roomId)
-            assertFailsWith<LockerWriteException> {
+            val write = runCatching {
                 strangerClient.updateLocker(roomId, AccountKeyspaces.ACCOUNT_STATE_LOCKER) { it.copy { schemaVersion = 99 } }
+            }.exceptionOrNull()
+            when (server.kind) {
+                ServerKind.KOTLIN -> assertIs<LockerWriteException>(write)
+                // The Go server serves the room only to its owner, so the write's read is denied first.
+                ServerKind.GO -> assertTrue(
+                    write is LockerWriteException || (write is RpcResponseException && write.code == Codes.PERMISSION_DENIED),
+                    write.toString(),
+                )
             }
 
             // Sign out drives → SignedOut and revokes the identity.

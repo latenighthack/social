@@ -17,6 +17,8 @@ import com.latenighthack.ktcrypto.Secp256r1KeyPair
 import com.latenighthack.ktcrypto.encode
 import com.latenighthack.ktcrypto.fromPrivateKey
 import com.latenighthack.ktcrypto.generate
+import com.latenighthack.ktbuf.net.RpcResponseException
+import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.common.RoomKeying
 import com.latenighthack.lockers.common.v1.LockScope
@@ -90,8 +92,16 @@ class AccountManagerImpl(
         val roomId = RoomKeying.publicKeyed(keyPair.publicKey.encode())
 
         // Authoritative existence check — getLocker fetches from the server on a cold cache
-        // and performs no write.
-        if (account.getLocker(roomId, AccountKeyspaces.ACCOUNT_STATE_LOCKER) == null) {
+        // and performs no write. A server with owner-only reads denies the read, attested by
+        // this key, exactly when the room has no lock (it was never created), so a denial means
+        // there is nothing to restore.
+        val state = try {
+            account.getLocker(roomId, AccountKeyspaces.ACCOUNT_STATE_LOCKER)
+        } catch (denied: RpcResponseException) {
+            if (denied.code != Codes.PERMISSION_DENIED) throw denied
+            null
+        }
+        if (state == null) {
             cachedKeyPair = null
             pendingKeyPair = CompletableDeferred()
             throw NoAccountToRestoreException()
@@ -111,6 +121,7 @@ class AccountManagerImpl(
         tentativeKeyPair = null
         committed = true
         mayAdoptLegacyStorage = false
+        newRoomPending = false
         publishOwner(keyPair)
         hasKey.value = true
         everReady = true
@@ -176,6 +187,18 @@ class AccountManagerImpl(
         return if (authority.contentEquals(keyPair.publicKey.encode())) keyPair else null
     }
 
+    /**
+     * The account key when [roomId] is this account's room, which is ROOM-locked to it; else null.
+     * Unlike [writeKey] it never waits for an identity: with none loaded (signed out) there is no
+     * key. The connector loads the identity before it opens a session, so every attested request
+     * finds it. A restore's tentative identity counts, so restore can read its own account state.
+     */
+    internal suspend fun readKey(roomId: RoomId): Secp256r1KeyPair? {
+        val authority = RoomKeying.authorityKey(roomId) ?: return null
+        val keyPair = cachedKeyPair ?: tentativeKeyPair ?: return null
+        return if (authority.contentEquals(keyPair.publicKey.encode())) keyPair else null
+    }
+
     /** The session key was (re)generated — mint a fresh one and re-lock the room on reconnect. */
     internal suspend fun regenerateSession() = identityMutex.withLock {
         if (!hasSessionKey()) generateKey()
@@ -192,6 +215,7 @@ class AccountManagerImpl(
         _generation.value += 1
         _owner.value = null
         roomInitialized = false
+        newRoomPending = false
         _lifecycle.value = if (everReady) Lifecycle.SignedOut else Lifecycle.NoAccount
     }
 
@@ -207,11 +231,11 @@ class AccountManagerImpl(
         )
         cachedKeyPair = keyPair
         mayAdoptLegacyStorage = false
+        // A new identity's room does not exist on the server yet; Ready waits for its lock.
+        newRoomPending = true
         publishOwner(keyPair)
         hasKey.value = true
         pendingKeyPair.complete(keyPair)
-        everReady = true
-        _lifecycle.value = Lifecycle.Ready(keyPair.publicKey.encode(), RoomKeying.publicKeyed(keyPair.publicKey.encode()))
     }
 
     private suspend fun loadRecord(): AccountRecord? =
@@ -232,6 +256,15 @@ class AccountManagerImpl(
     override val taskHealth = mutableTaskHealth.asStateFlow()
     private val runner = com.latenighthack.social.runtime.ManagerRunner(scope)
     private var everReady = false
+
+    /**
+     * The identity was minted here and its private room is not locked yet. Until it is, the room
+     * cannot be read even by its owner on a server with owner-only reads (an unlocked owner-only
+     * scope has no key to prove), and a subscription made before the lock is never owner-verified.
+     * So a new identity becomes Ready only once the room is initialized; a persisted or restored
+     * identity's room already exists and is Ready at once, offline included.
+     */
+    private var newRoomPending = false
     private var roomInitialized = false
     private var roomInitializedOwner: String? = null
     private val lockers: LockersClient? get() = runner.token as? LockersClient
@@ -286,9 +319,13 @@ class AccountManagerImpl(
             val key = cachedKeyPair ?: return@collectLatest
             val id = key.publicKey.encode()
             if (_owner.value != owner) return@collectLatest
-            everReady = true
-            _lifecycle.value = if (fatal != null) Lifecycle.Fatal(fatal)
-                else Lifecycle.Ready(id, RoomKeying.publicKeyed(id))
+            if (fatal != null) {
+                everReady = true
+                _lifecycle.value = Lifecycle.Fatal(fatal)
+            } else if (!newRoomPending) {
+                everReady = true
+                _lifecycle.value = Lifecycle.Ready(id, RoomKeying.publicKeyed(id))
+            }
             if (fatal == null && connected && (!roomInitialized || roomInitializedOwner != owner)) {
                 val initialized = try {
                     initializePrivateRoom(lockers, account)
@@ -301,6 +338,11 @@ class AccountManagerImpl(
                 if (_owner.value == owner) {
                     roomInitialized = initialized
                     if (initialized) roomInitializedOwner = owner
+                    if (initialized && newRoomPending) {
+                        newRoomPending = false
+                        everReady = true
+                        _lifecycle.value = Lifecycle.Ready(id, RoomKeying.publicKeyed(id))
+                    }
                 }
             }
         }
@@ -310,15 +352,16 @@ class AccountManagerImpl(
         val roomId = privateRoomId()
         val keyPair = sessionKeyPair()
 
-        account.subscribeToRoom(roomId)
         // Lock the whole room to this identity. On a public-keyed room the root lock must be
         // signed by the room authority (self); an already-present lock is a no-op on reconnect.
+        // Lock before subscribing: the subscription's owner proof needs the lock to verify.
         account.lockLocker(
             roomId,
             LockScope(kind = LockScopeKind.LOCK_SCOPE_ROOM),
             keyPair,
             parentKeyPair = keyPair,
         )
+        account.subscribeToRoom(roomId)
 
         if (account.getLocker(roomId, AccountKeyspaces.ACCOUNT_STATE_LOCKER) == null) {
             account.updateLocker(roomId, AccountKeyspaces.ACCOUNT_STATE_LOCKER) {

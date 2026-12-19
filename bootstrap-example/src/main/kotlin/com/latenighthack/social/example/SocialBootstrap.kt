@@ -13,6 +13,7 @@ suspend fun SocialComponent.startSocial(connectorState: KeyValueStore, version: 
     val client = LockersClient.create(
         rpcClient = rpcClient, database = database, keyValueStore = connectorState,
         keySource = authenticationKeySource, appVersion = version, lockKeySource = lockKeySource,
+        readAuthority = readAuthority,
     )
     try {
         lifecycles.forEach { it.start(client) }
