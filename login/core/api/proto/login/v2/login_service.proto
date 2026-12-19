@@ -1,0 +1,510 @@
+syntax = "proto3";
+
+package com.latenighthack.social.login.v2;
+
+option java_package = "com.latenighthack.social.login.v2";
+
+import "common/v1/signing.proto";
+
+// NON-CUSTODIAL multi-method login. The contract (transcripts, KDFs, state machines, server and
+// client rules) is docs/go/login-v2.md; this file is its wire form.
+//
+// Login proves control of a method (Apple, Google, phone OTP or a passkey) and returns ONLY
+// ciphertext: the account id, the account's single encrypted keyring and the root wrappers that
+// protect it. The server never receives an account private key, the client root, a key-encryption
+// key, a platform secret or a WebAuthn PRF output, so a successful login cannot decrypt anything on
+// its own. The client unwraps the root locally with a secret only it holds (an OS-protected platform
+// secret or a passkey PRF output).
+//
+// Login is for enrollment and recovery only. A returning enrolled device already holds its keys and
+// never needs a login refresh to open prepared mail; there are no sessions or bearer tokens here.
+//
+// Every mutation of an existing account, and every read of its keyring outside a fresh login, is
+// authorized by the account key: a SignedContent (common/v1/signing.proto) over a serialized
+// AccountAuthorization under signed-content label 7. Binding an extra method additionally needs a
+// fresh bind ticket proving that method. Accounts are never merged by email or by anything else.
+//
+// v1 (login/v1) is custodial and remains the Kotlin server's protocol; v2 shares no records with it.
+
+// The kind of a login method. Numbers match v1's Provider where they overlap.
+enum MethodKind {
+  METHOD_KIND_UNSPECIFIED = 0;
+  // Sign in with Apple. Subject = the verified id token's `sub` (issuer https://appleid.apple.com).
+  METHOD_KIND_APPLE = 1;
+  // Google Sign-In. Subject = the verified id token's `sub` (issuer https://accounts.google.com).
+  METHOD_KIND_GOOGLE = 2;
+  // Email magic link is deferred in v2. The number stays reserved so it keeps v1's meaning.
+  reserved 3;
+  reserved "METHOD_KIND_EMAIL";
+  // SMS one-time code. Subject = the E.164-normalized number. A phone number is a login subject
+  // only; it is never a mail locator, contact-discovery key or key-derivation input.
+  METHOD_KIND_PHONE = 4;
+  // A WebAuthn credential (passkey). Subject = the credential's raw id. One method per credential.
+  METHOD_KIND_PASSKEY = 5;
+}
+
+enum LoginResult {
+  LOGIN_RESULT_UNSPECIFIED = 0;
+  // The operation succeeded. Authenticate*: the method is bound and the keyring is returned.
+  LOGIN_RESULT_OK = 1;
+  // Authenticate* / FinishPasskeyRegistration: the method was proven but is bound to no account.
+  // `bind_ticket` is populated; redeem it with CreateAccount (new account) or Bind (existing).
+  LOGIN_RESULT_NEEDS_BINDING = 2;
+  // A presented proof, ticket, ceremony, nonce, authorization or field is malformed or unknown.
+  LOGIN_RESULT_INVALID = 3;
+  // The nonce, challenge, ceremony or bind ticket has expired.
+  LOGIN_RESULT_EXPIRED = 4;
+  // Too many failed attempts against a phone challenge; it is spent.
+  LOGIN_RESULT_EXHAUSTED = 5;
+  // Bind / CreateAccount / FinishPasskeyRegistration: this (kind, subject) is already bound to a
+  // DIFFERENT account. The binding is never moved or merged.
+  LOGIN_RESULT_ALREADY_BOUND = 6;
+  // A provider token, WebAuthn response or account signature failed verification.
+  LOGIN_RESULT_UNAUTHORIZED = 7;
+  // The method's handler is not configured on this server.
+  LOGIN_RESULT_PROVIDER_UNAVAILABLE = 8;
+  LOGIN_RESULT_RATE_LIMITED = 9;
+  // RemoveMethod: refused because it would leave the account with no login method.
+  LOGIN_RESULT_LAST_METHOD = 10;
+  // RemoveMethod / PutWrappedKeyring: refused because it would leave the account with no root
+  // wrapper of the current root generation (no remaining unlock route).
+  LOGIN_RESULT_LAST_UNLOCK_ROUTE = 11;
+  // The authorization names an account this server has never registered.
+  LOGIN_RESULT_UNKNOWN_ACCOUNT = 12;
+  // CreateAccount: the account id is already registered. Use Bind instead.
+  LOGIN_RESULT_ACCOUNT_EXISTS = 13;
+  // PutWrappedKeyring / Bind: `expected_revision` is not the stored keyring revision. Re-read with
+  // GetWrappedKeyring, merge locally, and retry.
+  LOGIN_RESULT_REVISION_CONFLICT = 14;
+  // RemoveMethod: no method with that id on this account.
+  LOGIN_RESULT_NOT_FOUND = 15;
+  // A per-account cap (methods, wrappers) or a size limit would be exceeded.
+  LOGIN_RESULT_LIMIT_EXCEEDED = 16;
+}
+
+// Why a nonce is requested. A nonce is only accepted for the purpose it was issued for.
+enum NoncePurpose {
+  NONCE_PURPOSE_UNSPECIFIED = 0;
+  // Bound into a native Apple / Google auth request and checked against the id token's `nonce`.
+  NONCE_PURPOSE_OIDC = 1;
+  // Carried as AccountAuthorization.challenge for ListMethods, RemoveMethod, PutWrappedKeyring and
+  // GetWrappedKeyring.
+  NONCE_PURPOSE_ACCOUNT_PROOF = 2;
+}
+
+// How a root wrapper's key-encryption key (KEK) is produced on the client. The server never sees
+// the KEK or its input secret.
+enum UnlockKind {
+  UNLOCK_KIND_UNSPECIFIED = 0;
+  // KEK from a random 32-byte platform secret the client keeps in OS-protected (optionally
+  // user-synced) key storage: iCloud Keychain, Android Block Store / Keystore, or equivalent.
+  // Reached after any login method (Apple, Google, phone); the login only fetches the ciphertext.
+  UNLOCK_KIND_PLATFORM_SECRET = 1;
+  // KEK from the WebAuthn PRF output of one passkey credential, evaluated on `prf_salt`.
+  UNLOCK_KIND_PASSKEY_PRF = 2;
+}
+
+// The account's ONE encrypted keyring: the account private key plus the separate mailbox, archive
+// and private-state secrets and their historical generations (plaintext schema: Keyring below).
+// Created exactly once, by CreateAccount; every later write is a compare-and-swap on `revision`, so
+// adding a login method can never create a second, empty archive.
+message KeyringEnvelope {
+  // Monotonic, starting at 1. The server accepts a new envelope only at stored revision + 1. Bound
+  // into the AEAD AAD, so the server cannot relabel an old envelope as a newer revision; clients
+  // also refuse any revision lower than the highest they have seen (rollback).
+  int64 revision = 1;
+  // Generation of the client root that encrypts this envelope, starting at 1. Increments only on a
+  // root rotation, which replaces every wrapper in the same write.
+  int32 root_generation = 2;
+  // Ciphertext format. 1 = AES-256-GCM under HKDF(root), nonce‖ciphertext‖tag (see the doc).
+  int32 format_version = 3;
+  // Opaque to the server. Never logged.
+  bytes ciphertext = 4;
+}
+
+// The client root, wrapped under one unlock route's KEK. Opaque to the server, which only enforces
+// the bookkeeping rules (one passkey wrapper per credential, last-route protection).
+message RootWrapper {
+  // Client-chosen random 16 bytes, unique per account. For UNLOCK_KIND_PASSKEY_PRF it MUST equal the
+  // passkey method's `method_id` (one wrapper per credential).
+  bytes unlock_id = 1;
+  UnlockKind kind = 2;
+  // Must equal the keyring's current root_generation when written.
+  int32 root_generation = 3;
+  // 1 = AES-256-GCM, nonce‖ciphertext‖tag over the 32-byte root (see the doc for KDF and AAD).
+  int32 format_version = 4;
+  // Non-secret client hint naming which local secret unwraps this (e.g. the platform-secret id), so
+  // a client can pick the right wrapper without trial decryption. Random, never derived from an
+  // identifier. Empty for passkey wrappers (the credential id is the hint).
+  bytes kek_hint = 5;
+  // Opaque to the server. Never logged.
+  bytes ciphertext = 6;
+}
+
+// Everything a proven login may read: ciphertext only.
+message WrappedKeyring {
+  // The account's 33-byte compressed secp256r1 public key.
+  bytes account_id = 1;
+  KeyringEnvelope keyring = 2;
+  // All wrappers of the keyring's current root generation, for every unlock route. Returning all of
+  // them discloses only ciphertext under KEKs the server has never seen.
+  repeated RootWrapper wrappers = 3;
+}
+
+// A bound (or, inside a NEEDS_BINDING response, pending) login method as shown to its owner. Never
+// carries a raw provider subject, a full phone number or an email address.
+message MethodInfo {
+  // Server-assigned random 16 bytes. For passkeys this is also the PRF wrapper's unlock_id and is
+  // bound into that wrapper's AAD.
+  bytes method_id = 1;
+  MethodKind kind = 2;
+  // Redacted, display-only label computed by the server at binding: "•••• 12" (last two digits) for
+  // phone, the provider name for Apple / Google, the registration display name for a passkey.
+  string label = 3;
+  int64 created_at_millis = 4;
+  int64 last_used_at_millis = 5;
+  // Passkey methods only.
+  PasskeyInfo passkey = 6;
+}
+
+message PasskeyInfo {
+  // The credential's raw id (also the method subject). Not secret; high entropy.
+  bytes credential_id = 1;
+  // The per-credential random 32-byte PRF input (WebAuthn `prf.eval.first`). Not secret: the PRF
+  // output depends on the authenticator-held credential secret, which never leaves it. Stable for
+  // the life of the credential.
+  bytes prf_salt = 2;
+  // The account holds a PASSKEY_PRF wrapper for this credential at the current root generation.
+  bool has_unlock = 3;
+  // WebAuthn BE / BS flags from the last verified ceremony (synced passkey indicators).
+  bool backup_eligible = 4;
+  bool backup_state = 5;
+}
+
+// Best-effort signup prefills read from a VERIFIED Apple / Google id token, for the new-account UI
+// only. Never stored, never used to look up or merge an account.
+message ProfilePrefill {
+  string display_name = 1;
+  string photo_url = 2;
+  string email = 3;
+}
+
+// The plaintext inside KeyringEnvelope.ciphertext. CLIENT-ONLY: it exists here so every client
+// platform agrees on its encoding; the server never sees it decrypted and never parses it.
+message Keyring {
+  // The account's 32-byte secp256r1 private key (the account_id's private half).
+  bytes account_private_key = 1;
+  // Every secret generation the account has ever used, including retired ones, so ciphertext
+  // written under an old generation stays readable after rotation.
+  repeated KeyringSecret secrets = 2;
+
+  message KeyringSecret {
+    // What the secret protects, e.g. "mailbox", "archive", "private-state". Product-defined.
+    string purpose = 1;
+    // Monotonic per purpose, starting at 1.
+    int32 generation = 2;
+    bytes secret = 3;
+    int64 created_at_millis = 4;
+    // True once superseded: kept for reading old ciphertext, never used to write.
+    bool retired = 5;
+  }
+}
+
+// ---- Account-key authorization -------------------------------------------------------------------
+
+// The payload of the account-key signature. Serialized, placed in SignedContent.content and signed
+// with the account key under signed-content label 7 (see the doc for the exact transcript). The
+// server verifies the signature against `account_id` over the exact received bytes BEFORE acting on
+// any field, and then reads the operation's parameters only from this verified payload, so no
+// parameter can be swapped outside the signature.
+message AccountAuthorization {
+  // The server's configured login audience (e.g. "login.v2:slowpost.example"). Must equal the
+  // server's own value, so an authorization cannot be replayed against another deployment.
+  string audience = 1;
+  // The 33-byte compressed secp256r1 account public key that signed this payload.
+  bytes account_id = 2;
+  // A NONCE_PURPOSE_ACCOUNT_PROOF nonce from RequestNonce (single use) for ListMethods, RemoveMethod,
+  // PutWrappedKeyring and GetWrappedKeyring. Empty for CreateAccount and Bind, whose freshness comes
+  // from the bind ticket.
+  string challenge = 3;
+  // SHA-256 of the raw bind ticket for CreateAccount and Bind; empty otherwise. The raw ticket is
+  // sent beside the authorization and must hash to this value.
+  bytes bind_ticket_hash = 4;
+
+  // Exactly one is set, and it must match the RPC that carries the authorization.
+  oneof operation {
+    CreateAccountOperation create_account = 10;
+    BindOperation bind = 11;
+    ListMethodsOperation list_methods = 12;
+    RemoveMethodOperation remove_method = 13;
+    PutWrappedKeyringOperation put_wrapped_keyring = 14;
+    GetWrappedKeyringOperation get_wrapped_keyring = 15;
+  }
+}
+
+// Register a new account with the ticket's method as its first method. The signature proves
+// possession of the client-generated account key.
+message CreateAccountOperation {
+  // The account's only keyring: revision 1, root_generation 1.
+  KeyringEnvelope keyring = 1;
+  // Zero or more root_generation-1 wrappers. A PASSKEY_PRF wrapper here may only name the ticket's
+  // pending method_id. With zero wrappers the account is device-only until a wrapper is added.
+  repeated RootWrapper wrappers = 2;
+}
+
+// Attach the ticket's freshly proven method to this existing account.
+message BindOperation {
+  // Optional wrappers to add in the same transaction, typically the new passkey's PRF wrapper.
+  repeated RootWrapper wrappers = 1;
+  // Required when `wrappers` is non-empty: the keyring revision the wrappers were made against.
+  int64 expected_revision = 2;
+}
+
+message ListMethodsOperation {}
+
+message RemoveMethodOperation {
+  bytes method_id = 1;
+}
+
+// Compare-and-swap update of the keyring and its wrappers. Applied atomically or not at all.
+message PutWrappedKeyringOperation {
+  // Must equal the stored keyring revision.
+  int64 expected_revision = 1;
+  // Optional new envelope at expected_revision + 1. If its root_generation is the current + 1 this
+  // is a root rotation: every older-generation wrapper is deleted and `put_wrappers` must all be the
+  // new generation.
+  KeyringEnvelope keyring = 2;
+  // Wrappers to insert or replace (keyed by unlock_id).
+  repeated RootWrapper put_wrappers = 3;
+  // unlock_ids of wrappers to delete.
+  repeated bytes delete_unlock_ids = 4;
+}
+
+message GetWrappedKeyringOperation {}
+
+// ---- RPC messages ----------------------------------------------------------------------------------
+
+message RequestNonceRequest {
+  NoncePurpose purpose = 1;
+}
+
+message RequestNonceResponse {
+  LoginResult result = 1;
+  // Single-use, short-lived, 32 random bytes as unpadded base64url. OIDC: Apple gets its SHA-256 hex
+  // as the request nonce, Google gets it verbatim. ACCOUNT_PROOF: goes in
+  // AccountAuthorization.challenge.
+  string nonce = 2;
+  int64 expires_in_seconds = 3;
+}
+
+message AuthenticateSocialRequest {
+  // APPLE or GOOGLE.
+  MethodKind kind = 1;
+  // The provider-issued OIDC id token from the native SDK. Never logged.
+  string id_token = 2;
+  // The raw NONCE_PURPOSE_OIDC nonce bound into the native request. Required (no legacy path). The
+  // server checks the token's `nonce` claim (Apple: SHA-256 hex of this; Google: this verbatim) and
+  // consumes it.
+  string nonce = 3;
+}
+
+message StartPhoneCodeRequest {
+  // As entered. The server normalizes it to E.164 (a leading '+' or `default_region` is required).
+  string phone_number = 1;
+  // ISO 3166-1 alpha-2 region used only to parse a number without a leading '+'.
+  string default_region = 2;
+}
+
+// The start was accepted, or rejected for rate or format. Nothing is returned that reveals whether
+// the number is bound: OK is returned for bound and unbound numbers alike.
+message StartPhoneCodeResponse {
+  LoginResult result = 1;
+  int64 expires_in_seconds = 2;
+}
+
+message VerifyPhoneCodeRequest {
+  string phone_number = 1;
+  string default_region = 2;
+  // The one-time code delivered by SMS. Never logged.
+  string code = 3;
+}
+
+message BeginPasskeyRegistrationRequest {
+  // User-chosen display name for the credential (WebAuthn user.name / user.displayName and the
+  // method label). Not an identifier; at most 64 characters.
+  string display_name = 1;
+}
+
+message BeginPasskeyRegistrationResponse {
+  LoginResult result = 1;
+  // Opaque, single-use handle for FinishPasskeyRegistration. Never logged.
+  bytes ceremony_id = 2;
+  // PublicKeyCredentialCreationOptionsJSON (WebAuthn L3, base64url binary fields): the inner
+  // `publicKey` object of go-webauthn's CredentialCreation. Carries no PRF extension; the client
+  // adds `prf.eval.first = prf_salt` itself.
+  string options_json = 3;
+  // The random 32-byte PRF input this credential will use for its whole life. Not secret.
+  bytes prf_salt = 4;
+}
+
+message FinishPasskeyRegistrationRequest {
+  bytes ceremony_id = 1;
+  // RegistrationResponseJSON (WebAuthn L3 PublicKeyCredential.toJSON()), the form go-webauthn's
+  // protocol.ParseCredentialCreationResponseBytes reads. The client MUST strip
+  // clientExtensionResults.prf.results before sending; the server rejects the request with INVALID
+  // if any PRF output is present. Never logged.
+  string credential_json = 2;
+}
+
+message BeginPasskeyAssertionRequest {
+  // Optional credential ids the client already knows (e.g. from a prior discoverable assertion or a
+  // ListMethods). When set they become allowCredentials and `prf_inputs` is filled, so a single
+  // ceremony can also evaluate PRF (evalByCredential). Empty = discoverable (usernameless) login.
+  repeated bytes credential_ids = 1;
+}
+
+message BeginPasskeyAssertionResponse {
+  LoginResult result = 1;
+  bytes ceremony_id = 2;
+  // PublicKeyCredentialRequestOptionsJSON: the inner `publicKey` object of go-webauthn's
+  // CredentialAssertion. Carries no PRF extension.
+  string options_json = 3;
+  // For each known requested credential, its stable PRF input, for the client's
+  // prf.evalByCredential. Unknown ids are silently omitted.
+  repeated PrfInput prf_inputs = 4;
+
+  message PrfInput {
+    bytes credential_id = 1;
+    bytes prf_salt = 2;
+  }
+}
+
+message FinishPasskeyAssertionRequest {
+  bytes ceremony_id = 1;
+  // AuthenticationResponseJSON (WebAuthn L3), as go-webauthn's
+  // protocol.ParseCredentialRequestResponseBytes reads it. PRF results MUST be stripped (INVALID
+  // otherwise). Never logged.
+  string credential_json = 2;
+}
+
+// The result of proving a method (social, phone or passkey assertion / registration).
+message AuthenticateResponse {
+  LoginResult result = 1;
+  // NEEDS_BINDING only: 32 random bytes authorizing one CreateAccount or Bind of the just-proven
+  // method, short-lived and single-use. A bearer secret: never logged, never persisted by clients.
+  bytes bind_ticket = 2;
+  int64 bind_ticket_expires_in_seconds = 3;
+  // OK: the bound method that was proven. NEEDS_BINDING: the pending method, with its pre-assigned
+  // method_id (and, for passkeys, credential_id and prf_salt) so the client can build that method's
+  // wrapper before binding.
+  MethodInfo method = 4;
+  // OK only: the account's ciphertext. Alone it decrypts nothing.
+  WrappedKeyring keyring = 5;
+  // Social NEEDS_BINDING only (see ProfilePrefill).
+  ProfilePrefill prefill = 6;
+}
+
+message CreateAccountRequest {
+  // The raw ticket from a NEEDS_BINDING response. Never logged.
+  bytes bind_ticket = 1;
+  // SignedContent(label 7) over AccountAuthorization{ create_account, bind_ticket_hash }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 2;
+}
+
+message CreateAccountResponse {
+  LoginResult result = 1;
+  // OK: the account's first method.
+  MethodInfo method = 2;
+}
+
+message BindRequest {
+  bytes bind_ticket = 1;
+  // SignedContent(label 7) over AccountAuthorization{ bind, bind_ticket_hash }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 2;
+}
+
+message BindResponse {
+  LoginResult result = 1;
+  // OK: the newly bound method (or the existing one, if this exact subject was already bound to
+  // this same account).
+  MethodInfo method = 2;
+}
+
+message ListMethodsRequest {
+  // SignedContent(label 7) over AccountAuthorization{ list_methods, challenge }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 1;
+}
+
+message ListMethodsResponse {
+  LoginResult result = 1;
+  repeated MethodInfo methods = 2;
+  // Current keyring revision and the number of current-generation wrappers per kind, so a client
+  // can judge recovery readiness without downloading ciphertext.
+  int64 keyring_revision = 3;
+  int32 platform_secret_wrappers = 4;
+  int32 passkey_prf_wrappers = 5;
+}
+
+message RemoveMethodRequest {
+  // SignedContent(label 7) over AccountAuthorization{ remove_method, challenge }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 1;
+}
+
+message RemoveMethodResponse {
+  LoginResult result = 1;
+}
+
+message PutWrappedKeyringRequest {
+  // SignedContent(label 7) over AccountAuthorization{ put_wrapped_keyring, challenge }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 1;
+}
+
+message PutWrappedKeyringResponse {
+  LoginResult result = 1;
+  // The stored revision after the call (also on REVISION_CONFLICT).
+  int64 revision = 2;
+}
+
+message GetWrappedKeyringRequest {
+  // SignedContent(label 7) over AccountAuthorization{ get_wrapped_keyring, challenge }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 1;
+}
+
+message GetWrappedKeyringResponse {
+  LoginResult result = 1;
+  WrappedKeyring keyring = 2;
+}
+
+service Login {
+  // Single-use nonce for an OIDC request or an account-key authorization.
+  rpc RequestNonce(RequestNonceRequest) returns (RequestNonceResponse);
+
+  // Apple / Google: verify the id token (issuer, audience, signature, expiry, nonce), then return
+  // the bound account's ciphertext or a bind ticket.
+  rpc AuthenticateSocial(AuthenticateSocialRequest) returns (AuthenticateResponse);
+
+  // Phone OTP: start sends a code by SMS; verify proves it.
+  rpc StartPhoneCode(StartPhoneCodeRequest) returns (StartPhoneCodeResponse);
+  rpc VerifyPhoneCode(VerifyPhoneCodeRequest) returns (AuthenticateResponse);
+
+  // Passkey registration. Finish never binds: it returns NEEDS_BINDING with a ticket for
+  // CreateAccount or Bind.
+  rpc BeginPasskeyRegistration(BeginPasskeyRegistrationRequest) returns (BeginPasskeyRegistrationResponse);
+  rpc FinishPasskeyRegistration(FinishPasskeyRegistrationRequest) returns (AuthenticateResponse);
+
+  // Passkey login.
+  rpc BeginPasskeyAssertion(BeginPasskeyAssertionRequest) returns (BeginPasskeyAssertionResponse);
+  rpc FinishPasskeyAssertion(FinishPasskeyAssertionRequest) returns (AuthenticateResponse);
+
+  // First method for a new, client-generated account key (ticket + proof of possession).
+  rpc CreateAccount(CreateAccountRequest) returns (CreateAccountResponse);
+
+  // Attach an extra proven method to an existing account (fresh ticket + account-key signature).
+  rpc Bind(BindRequest) returns (BindResponse);
+
+  // Account-key-signed management.
+  rpc ListMethods(ListMethodsRequest) returns (ListMethodsResponse);
+  rpc RemoveMethod(RemoveMethodRequest) returns (RemoveMethodResponse);
+  rpc PutWrappedKeyring(PutWrappedKeyringRequest) returns (PutWrappedKeyringResponse);
+  rpc GetWrappedKeyring(GetWrappedKeyringRequest) returns (GetWrappedKeyringResponse);
+}
