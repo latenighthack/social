@@ -16,6 +16,9 @@ import (
 
 	"github.com/latenighthack/lockers/go/lockers"
 	"github.com/latenighthack/social/go/internal/content"
+	"github.com/latenighthack/social/go/internal/login"
+	"github.com/latenighthack/social/go/internal/login/passkey"
+	"github.com/latenighthack/social/go/internal/login/phone"
 	"github.com/latenighthack/social/go/internal/rooms"
 )
 
@@ -36,6 +39,25 @@ type (
 	RoomsConfig         = rooms.Config
 )
 
+// Login (login.v2) configuration and provider contracts, re-exported for consumers.
+type (
+	LoginConfig        = login.Config
+	LoginOIDCConfig    = login.OIDCConfig
+	LoginPhoneConfig   = login.PhoneConfig
+	LoginPasskeyConfig = passkey.Config
+	// SmsSender delivers phone codes. The body holds the code; implementations must not log it.
+	SmsSender = phone.Sender
+)
+
+// Login configuration from LOGIN_* environment variables, and the SMS senders.
+var (
+	LoginConfigFromEnv = login.ConfigFromEnv
+	// NewTwilioSmsSender sends through Twilio's Messages API.
+	NewTwilioSmsSender = phone.NewTwilio
+	// NewDevSmsSink keeps codes in memory; login accepts it only in development mode.
+	NewDevSmsSink = phone.NewDevSink
+)
+
 // Content blob stores, for programmatic composition through ContentOptions.
 var (
 	NewFileBlobStore   = content.NewFileStore
@@ -54,6 +76,9 @@ type Config struct {
 	ContentAdapters *ContentOptions
 	// Rooms enables the custodial group invite-code Join service. Never set it for Slowpost.
 	Rooms *RoomsConfig
+	// Login enables the non-custodial login.v2 service (docs/go/login-v2.md). Only the providers
+	// configured in it are served.
+	Login *LoginConfig
 	// Clock signs time-limited delivery URLs; nil uses the system clock.
 	Clock interface{ Now() time.Time }
 }
@@ -83,6 +108,13 @@ func Extensions(ctx context.Context, cfg Config) ([]lockers.Extension, error) {
 	}
 	if cfg.Rooms != nil {
 		e, err := rooms.New(*cfg.Rooms)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	if cfg.Login != nil {
+		e, err := login.New(*cfg.Login)
 		if err != nil {
 			return nil, err
 		}

@@ -40,7 +40,7 @@ under [Open questions](#open-questions). Do not decide those cases silently in c
    tokens and account ids are never key-derivation inputs, mail locators or contact-discovery keys.
 9. **Never logged.** This covers id tokens, OTP codes, full phone numbers, bind tickets, nonces,
    ceremony ids, WebAuthn request and response JSON, `SignedContent` authorizations, keyring and
-   wrapper ciphertext, PRF salts paired with account ids, and any PRF output. The ban applies to
+   wrapper ciphertext, identifier keys and subject HMACs, and any PRF output. The ban applies to
    logs, metrics labels, traces and client telemetry.
 
 ## 2. Key hierarchy (client side)
@@ -100,15 +100,21 @@ aad = PAE("social/login/v2/root-wrapper", account_id, unlock_id, i64(kind), i64(
 PLATFORM_SECRET:
   KEK = HKDF(ikm = platform_secret, salt = "",
              info = PAE("social/login/v2/kek/platform-secret", account_id, unlock_id, i64(root_generation)))
-PASSKEY_PRF:   (unlock_id = method_id; prf_output = WebAuthn prf.results.first evaluated on prf_salt)
-  KEK = HKDF(ikm = prf_output, salt = prf_salt,
+PASSKEY_PRF:   (unlock_id = method_id; prf_output = WebAuthn prf.results.first evaluated on PRF_INPUT)
+  PRF_INPUT = SHA-256("social/login/v2/passkey-prf/v1")      // the same public value for every credential
+  KEK = HKDF(ikm = prf_output, salt = "",
              info = PAE("social/login/v2/kek/passkey-prf", account_id, credential_id, unlock_id, i64(root_generation)))
 
 ciphertext = SEAL(KEK, aad, root)         // exactly 12 + 32 + 16 = 60 bytes
 ```
 
-`kind` is the `UnlockKind` enum number. The PRF input is `prf_salt` as given. The WebAuthn client
-applies its own `"WebAuthn PRF\0"` hashing, so the client MUST NOT pre-hash it. The wrapper is
+`kind` is the `UnlockKind` enum number. The PRF input is the fixed, domain-separated `PRF_INPUT`
+(32 bytes) for every credential and every ceremony, passed as `prf.eval.first`. It is not secret:
+the authenticator's per-credential PRF secret makes the output differ per credential, and the KEK's
+`info` binds the account, credential and method. The WebAuthn client applies its own
+`"WebAuthn PRF\0"` hashing to `PRF_INPUT`, so the client MUST NOT hash it again. Because the input
+is fixed, a discoverable assertion (no `allowCredentials`) can evaluate PRF with `eval.first` and
+unlock in one prompt. The wrapper is
 cryptographically bound to the account, to the unlock route (for a passkey, the credential and
 method), to the root generation and to the format version.
 
@@ -222,10 +228,18 @@ After a method is proven as `(kind, subject)`, in one txn:
   `method` (that record as `MethodInfo`) and `keyring` (the account's `KeyringEnvelope` plus *all*
   wrappers whose `root_generation` equals the envelope's).
 - **Unbound:** generate `ticket` (32 CSPRNG bytes) and `method_id` (16 CSPRNG bytes). Store
-  `BindTicketRecord{SHA-256(ticket), kind, subject, method_id, label, passkey?, expiry = now + 10 min}`.
-  Return `NEEDS_BINDING` with `bind_ticket`, `bind_ticket_expires_in_seconds = 600`, and `method`
-  (the pending `method_id`, `kind`, `label`, and for passkeys `credential_id` and `prf_salt`).
-  `prefill` is set only for social logins.
+  `BindTicketRecord{SHA-256(ticket), kind, subject, subject_key_version, method_id, label, passkey?,
+  expiry = now + 10 min}`. Return `NEEDS_BINDING` with `bind_ticket`,
+  `bind_ticket_expires_in_seconds = 600`, and `method` (the pending `method_id`, `kind`, `label`, and
+  for passkeys `credential_id`). `prefill` is set only for social logins.
+- **Bound phone number:** as *Bound*, and the response also carries a `bind_ticket` for the proven
+  number (stored as for *Unbound*, with the existing method's label). Redeeming it through
+  CreateAccount or Bind for a different account **moves** the number (§5.6, §5.7). This is the only
+  way a binding changes accounts.
+
+`subject` here is always the HMAC of §6.1, never the identifier itself. A ticket issued under an
+identifier key that is no longer current returns `EXPIRED` from CreateAccount and Bind, so the
+client proves the method again.
 
 Labels: phone is `"•••• " + last two digits`; Apple is `"Apple"`; Google is `"Google"`; a passkey
 uses the registration display name.
@@ -267,19 +281,24 @@ StartPhoneCode(n) ─► SMS(code) ─► VerifyPhoneCode(n, code) ─► OK(key
 1. **Normalize** both RPCs the same way. Parse with libphonenumber
    (`github.com/nyaruka/phonenumbers`), using `default_region` only if the number lacks a leading
    `+`. The number must pass `IsValidNumber` and is formatted as E.164. A failure returns `INVALID`.
-   The subject is the E.164 string.
+   The subject is the E.164 string, stored only as its HMAC (§6.1). The plaintext number exists only
+   in memory for the duration of a request, to send the SMS.
 2. **Start.** No SMS sender returns `PROVIDER_UNAVAILABLE`. Limits: a 60 s cooldown per number, at
    most 5 sends per number per rolling 24 h, and the global budget. Exceeding any of them returns
    `RATE_LIMITED`. Generate a uniform 6-digit code with `crypto/rand`. In one txn, upsert
-   `PhoneChallengeRecord{e164, HMAC-SHA256(salt, code), salt(16), now + 10 min, attempts = 5}`,
-   replacing any earlier code, and update the send counters. Send after commit. If the send fails,
-   delete the challenge and return `PROVIDER_UNAVAILABLE`. Otherwise return `OK` (`expires_in = 600`)
-   **whether or not the number is bound**.
+   `PhoneChallengeRecord{phone_hash, HMAC-SHA256(salt, code), salt(16), now + 10 min, attempts = 5}`
+   keyed by the number's §6.1 HMAC, replacing any earlier code, and update the send counters. Send
+   after commit. If the send fails, void the code (keeping the counters) and return
+   `PROVIDER_UNAVAILABLE`. Otherwise return `OK` (`expires_in = 600`) **whether or not the number is
+   bound**.
 3. **Verify.** All of this happens in one txn with the challenge row locked, so concurrent guesses
-   cannot exceed the attempt cap. With no challenge, return `INVALID`. With an expired challenge,
-   delete it and return `EXPIRED`. With `attempts_remaining ≤ 0`, return `EXHAUSTED`. Compare the
-   HMAC in constant time. If it is wrong, decrement and return `INVALID`, or `EXHAUSTED` when the
-   count reaches 0. If it is right, delete the challenge and follow §5.2 in the same txn.
+   cannot exceed the attempt cap. With no challenge (or no live code), return `INVALID`. With an
+   expired code, void it and return `EXPIRED`. With `attempts_remaining ≤ 0`, return `EXHAUSTED`.
+   Compare the HMAC in constant time. If it is wrong, decrement and return `INVALID`, or
+   `EXHAUSTED` when the count reaches 0. If it is right, void the code and follow §5.2 in the same
+   txn. "Void" clears the code hash, salt and attempts but keeps the row, because it carries the
+   cooldown and the 24 h send counters; the row is deleted once both the code and the send window
+   have expired.
 
 The worst case is 5 sends × 5 attempts = 25 guesses per number per 24 h, a probability of about
 2.5×10⁻⁵. The code is never stored, and only its hash is. Logs carry at most the last two digits.
@@ -294,28 +313,32 @@ verifier is `github.com/go-webauthn/webauthn`.
 **PRF secrecy.** The server MUST NOT receive PRF output. Before go-webauthn parses
 `credential_json`, the server parses it as generic JSON. If
 `clientExtensionResults.prf.results` exists, or any `clientExtensionResults.prf` member other than
-`enabled`, the server returns `INVALID`. It must not log the body, and it must not persist anything
+`enabled`, or `clientExtensionResults.hmacGetSecret` (the CTAP2 secret underlying PRF), the server
+returns `INVALID`. Member names are matched case-insensitively, because the JSON decoder used later
+matches them that way. It must not log the body, and it must not persist anything
 from that request. The ceremony is still consumed. `credential_json` may be at most 64 KiB.
 
 **Registration.** Registration never binds. It yields a ticket, and the account is chosen by
 CreateAccount or Bind.
 
 ```
-BeginPasskeyRegistration(name) ─► {ceremony_id, options_json, prf_salt}
-   ─► navigator.credentials.create / ASAuthorization / CredentialManager  (+ prf.eval.first = prf_salt)
-   ─► FinishPasskeyRegistration(ceremony_id, json) ─► NEEDS_BINDING(ticket, method{id, credential_id, prf_salt})
+BeginPasskeyRegistration(name) ─► {ceremony_id, options_json}
+   ─► navigator.credentials.create / ASAuthorization / CredentialManager  (+ prf.eval.first = PRF_INPUT)
+   ─► FinishPasskeyRegistration(ceremony_id, json) ─► NEEDS_BINDING(ticket, method{id, credential_id})
    ─► CreateAccount(ticket, …) | Bind(ticket, …)
 ```
 
 - **Begin.** `display_name` is trimmed and must be 1 to 64 characters. Otherwise `INVALID`. Generate
   `user_handle` (32 random bytes, never the account id, and new for each registration so that a
-  synced platform keychain does not overwrite an earlier credential), `prf_salt` (32 random bytes)
-  and `ceremony_id` (32 random bytes). Call `webauthn.BeginRegistration` with the user
+  synced platform keychain does not overwrite an earlier credential) and `ceremony_id` (32 random
+  bytes). Call `webauthn.BeginRegistration` with the user
   `{id: user_handle, name = displayName = display_name}`, `ResidentKey: required`,
   `UserVerification: required`, attestation `none`, and no `excludeCredentials`. Store
   `PasskeyCeremonyRecord{SHA-256(ceremony_id), REGISTRATION, SessionData JSON, user_handle,
-  prf_salt, display_name, now + 5 min}`. `options_json` is
-  `json.Marshal(creation.Response)`, the inner `publicKey` object.
+  display_name, now + 5 min}`. `options_json` is `json.Marshal(creation.Response)`, the inner
+  `publicKey` object. It carries no PRF extension: the client adds `prf.eval.first = PRF_INPUT`
+  itself, so go-webauthn is configured to ignore unsolicited extension outputs (the `prf.enabled`
+  it then sees).
 - **Finish.** Look up the ceremony and delete it, whatever the outcome. If it is missing or the type
   is wrong, return `INVALID`. If it has expired, return `EXPIRED`. Apply the PRF check. Then call
   `protocol.ParseCredentialCreationResponseBytes` and `webauthn.CreateCredential`, which check the
@@ -323,25 +346,24 @@ BeginPasskeyRegistration(name) ─► {ceremony_id, options_json, prf_salt}
   The credential id must be 16 to 1023 bytes. If a `MethodRecord(PASSKEY, credential_id)` already
   exists, return `ALREADY_BOUND`. Otherwise follow §5.2 with subject = credential id and
   `passkey = PasskeyCredentialRecord{credential_id, COSE public key, attestation type, aaguid,
-  sign_count, user_handle, prf_salt, BE, BS, transports}`.
+  sign_count, user_handle, BE, BS, transports}`.
 
-**Assertion.** There are two shapes. The client cannot know a credential's PRF salt before the
-credential is chosen, and WebAuthn's `evalByCredential` requires `allowCredentials`.
+**Assertion.** Both shapes evaluate PRF with `prf.eval.first = PRF_INPUT` and unlock in one
+prompt.
 
 ```
 targeted (client knows credential ids):
-  BeginPasskeyAssertion([ids]) ─► {ceremony_id, options_json(allowCredentials), prf_inputs[]}
-    ─► get() with prf.evalByCredential ─► FinishPasskeyAssertion ─► OK(keyring)  — unlocks in one prompt
+  BeginPasskeyAssertion([ids]) ─► {ceremony_id, options_json(allowCredentials)}
+    ─► get() with prf.eval.first ─► FinishPasskeyAssertion ─► OK(keyring)
 
 discoverable (new device, nothing known):
-  BeginPasskeyAssertion([]) ─► get() without PRF ─► FinishPasskeyAssertion ─► OK(keyring, method{credential_id, prf_salt})
-    ─► (if a PASSKEY_PRF wrapper exists for it) targeted assertion on [credential_id] ─► unlock
+  BeginPasskeyAssertion([]) ─► {ceremony_id, options_json}
+    ─► get() with prf.eval.first ─► FinishPasskeyAssertion ─► OK(keyring, method{credential_id})
 ```
 
 - **Begin.** Accept at most 16 `credential_ids`, each at most 1023 bytes. Otherwise `INVALID`. Use
   `webauthn.BeginDiscoverableLogin` with `UserVerification: required`. When ids are given, also set
-  `WithAllowedCredentials`. Fill `prf_inputs` for the given ids that are bound passkeys and omit the
-  rest. Store a `PasskeyCeremonyRecord{…, ASSERTION, SessionData, now + 5 min}`.
+  `WithAllowedCredentials`. Store a `PasskeyCeremonyRecord{…, ASSERTION, SessionData, now + 5 min}`.
 - **Finish.** Handle the ceremony and PRF check as for registration, then call
   `protocol.ParseCredentialRequestResponseBytes`. Find `MethodRecord(PASSKEY, rawId)`; if it is
   missing (unknown, revoked or never bound), return `INVALID`. The response's `userHandle` must
@@ -376,7 +398,8 @@ Server: run §3.1. Then, in one txn:
    ticket.
 6. Insert the `AccountRecord`, the `MethodRecord` (with `method_id`, label and passkey taken from the
    ticket) and the wrappers. A unique violation on `(kind, subject)` rolls back the inserts and
-   returns `ALREADY_BOUND`.
+   returns `ALREADY_BOUND`, except for a PHONE subject bound to another account: that binding is
+   **moved** in the same txn (§5.7 step 7).
 7. Record consumption (`consumed_by_account_id`, result) for OK and ALREADY_BOUND.
 
 ### 5.7 Bind (extra method, existing account)
@@ -394,10 +417,14 @@ Server: run §3.1. Then, in one txn, apply steps 1 to 3 of §5.6, followed by:
 6. If `wrappers` is non-empty, `expected_revision` must equal the keyring revision. Otherwise return
    `REVISION_CONFLICT`. Validate the wrappers (§5.10), where a PRF wrapper may name only the pending
    method.
-7. Insert the method. On a unique violation on `(kind, subject)`: if the existing binding is to a
-   *different* account, return `ALREADY_BOUND`; if it is to *this* account, return `OK` with the
-   existing `MethodInfo`, ignore `wrappers`, and leave the client to re-put them for the existing
-   `method_id`.
+7. Insert the method. On a unique violation on `(kind, subject)`: if it is to *this* account,
+   return `OK` with the existing `MethodInfo`, ignore `wrappers`, and leave the client to re-put
+   them for the existing `method_id`. If it is to a *different* account and the kind is PHONE, lock
+   that account, delete its method row for the number, and insert the new one: the number **moves
+   immediately**. The old account keeps its keyring and other methods, and may be left with zero
+   methods (it is then reachable only from its enrolled devices, which hold the account key and can
+   Bind again). Wrappers are keyed by account, so nothing of the old account is visible to the new
+   one. Any other kind on a different account returns `ALREADY_BOUND`.
 8. Insert the wrappers. Record consumption for OK and ALREADY_BOUND.
 
 `INVALID`, `EXPIRED`, `UNKNOWN_ACCOUNT`, `LIMIT_EXCEEDED` and `REVISION_CONFLICT` leave the ticket
@@ -469,20 +496,38 @@ keyring.
 | Record | Key / uniqueness (DB-enforced) | Contents | Secret? |
 |---|---|---|---|
 | `AccountRecord` | PK `account_id` | one `KeyringEnvelope` | ciphertext only |
-| `MethodRecord` | PK `method_id`; **UNIQUE (`kind`, `subject`)**; index `account_id` | subject, label, passkey public data | subject is PII (phone, provider sub) |
+| `MethodRecord` | PK `method_id`; **UNIQUE (`kind`, `subject`)**; index `account_id` | subject HMAC + key version, label, passkey public data | HMAC only (§6.1) |
 | `WrapperRecord` | **PK (`account_id`, `unlock_id`)** | `RootWrapper` | ciphertext only |
 | `NonceRecord` | PK `SHA-256(nonce)` | purpose, expiry | hash only |
-| `PhoneChallengeRecord` | PK `e164` | HMAC(code), attempts, send counters | hash only |
-| `BindTicketRecord` | PK `SHA-256(ticket)` | proven (kind, subject), pending method, consumption | hash only |
-| `PasskeyCeremonyRecord` | PK `SHA-256(ceremony_id)` | go-webauthn SessionData, user handle, prf salt | challenge is not secret after use |
+| `PhoneChallengeRecord` | PK phone HMAC (§6.1) | HMAC(code), attempts, send counters | hash only |
+| `BindTicketRecord` | PK `SHA-256(ticket)` | proven (kind, subject HMAC, key version), pending method, consumption | hash only |
+| `PasskeyCeremonyRecord` | PK `SHA-256(ceremony_id)` | go-webauthn SessionData, user handle | challenge is not secret after use |
 | `RateLimitRecord` | PK `bucket` | window counter | no |
 
-`account_id` is a public key and `prf_salt` is a public value. No row holds anything that decrypts
-anything.
+`account_id` is a public key. No row holds anything that decrypts anything, and no row holds a
+phone number or provider subject in plaintext.
 
 Per-dialect migrations (SQLite and PostgreSQL) MUST declare the unique constraints shown in bold.
 Every write that changes an account's methods, wrappers or keyring MUST lock the account row first.
-Doing so serializes concurrent links, removals and keyring writes for that account.
+Doing so serializes concurrent links, removals and keyring writes for that account. On PostgreSQL
+(READ COMMITTED) locks are `SELECT … FOR UPDATE`. Expired rows are removed lazily on read and by a
+one-shot wake scheduled for the earliest deadline plus a one-minute grace; there is no periodic job.
+
+### 6.1 Identifiers at rest
+
+```
+subject = HMAC-SHA256(identifier_key, PAE("social/login/v2/subject", i64(kind), identifier))
+```
+
+`identifier` is the E.164 number, the provider `sub`, or the passkey credential id. `identifier_key`
+is a 32-byte server secret from configuration (`LOGIN_IDENTIFIER_KEY`), with an integer version
+stored beside every subject. Development mode may default it; production startup fails without it.
+
+Rotation: configure a new current key and version, and keep the old ones as previous keys. Lookups
+try the current key first, then previous keys newest first; a hit under an old key is re-keyed to
+the current key in the same txn. A key can be dropped once no row carries its version. Losing every
+key orphans every binding (the accounts remain usable from enrolled devices). Phone challenge rows
+are short-lived and are not re-keyed; a challenge started under the old key is simply not found.
 
 ## 7. KMP client rules
 
@@ -494,7 +539,7 @@ Doing so serializes concurrent links, removals and keyring writes for that accou
 3. Show **recovery readiness** only after verifying a usable second route: unwrap it successfully
    (a fresh PRF evaluation, or a synced secret read back) on the current device, or confirm it with
    a second device. A wrapper's existence is not enough.
-4. **Passkey enrollment.** Request `prf.eval.first = prf_salt` at create. If `results.first` is
+4. **Passkey enrollment.** Request `prf.eval.first = PRF_INPUT` (§2.3) at create. If `results.first` is
    present, derive the KEK and send the PRF wrapper in CreateAccount or Bind. If it is not, after
    binding run a targeted assertion with `evalByCredential` and `PutWrappedKeyring` the wrapper. If
    PRF is still unavailable, keep the passkey as a login-only method, mark it "cannot unlock", and
@@ -544,28 +589,30 @@ Doing so serializes concurrent links, removals and keyring writes for that accou
   (`LAST_UNLOCK_ROUTE`). An account-key holder can still delete wrappers that are not the last one.
   The client rules (rule 9) guard against that.
 - **Number reassignment or SIM swap.** A new holder of the number who passes OTP receives the old
-  account's id and *ciphertext only*. Without a platform secret or a PRF output that unwraps
-  nothing, and without the account key it cannot Bind, Remove or Put. The old owner's enrolled
-  devices are unaffected, because login is not needed to use them. The new holder cannot register
-  the number for a fresh account until the old owner removes it ([open question
-  1](#open-questions)). Phone numbers are never locators or key inputs, so reassignment exposes
-  nothing else.
-- **OTP-only takeover** gains nothing beyond the above. This is the S2 acceptance case.
+  account's id and *ciphertext only*, plus a ticket. Without a platform secret or PRF output it
+  unwraps nothing, and without the old account key it cannot Bind, Remove or Put on that account.
+  Redeeming the ticket in CreateAccount or Bind for *its own* account moves the number (§5.7): the
+  old account loses phone login immediately, possibly down to zero methods. The old owner's
+  enrolled devices are unaffected, because login is not needed to use them, and they can bind a new
+  method with the account key. Phone numbers are never locators or key inputs, so reassignment
+  exposes nothing else.
+- **OTP-only takeover** gains nothing beyond the above: the attacker's new account holds the
+  number, never the victim's wrappers or keyring. This is the S2 acceptance case, and it is a denial
+  of phone login to the victim, not a disclosure.
 - **PRF unavailable.** The passkey still authenticates and returns ciphertext. Unlock then needs a
   platform secret, device transfer or another passkey. The client marks such passkeys login-only.
   If a client bug sends PRF output, the server rejects the request unread and unlogged. The client
   MUST then treat that credential's KEK as exposed and rotate (§2.4).
 - **Malicious or compromised server.** It holds only ciphertext and public data. It can withhold
   or roll back data, which is a denial of service: the AAD binds the revision, and clients reject
-  lower revisions. It can serve a wrong `prf_salt`, which also only denies service. It can write a
+  lower revisions. It can write a
   binding row that gives an attacker's login the victim's *ciphertext*, which still cannot be
   decrypted. It cannot obtain a KEK.
 - **Account-key compromise** is already total compromise in Lockers. In login it also allows
   binding methods and replacing the keyring (denial of service), and rotation cannot undo that.
   Recovery from it is a new account.
 - **Enumeration.** `StartPhoneCode` answers the same for bound and unbound numbers.
-  `Authenticate*` reveals binding status only to whoever just proved the method. Credential ids are
-  unguessable, so the `prf_inputs` omission is not a useful oracle.
+  `Authenticate*` reveals binding status only to whoever just proved the method.
 - **Logging.** See invariant 9. go-webauthn errors may include parsed client data, so log only the
   error *type*.
 
@@ -577,7 +624,7 @@ account, a concurrent bind of the same subject, a replayed proof (token, code, c
 authorization, ticket), an expired proof, removal of a non-last method, and refusal of the last
 method.
 
-Passkey-specific tests: targeted single-prompt unlock; discoverable then targeted unlock; PRF
+Passkey-specific tests: targeted single-prompt unlock; discoverable single-prompt unlock; PRF
 unavailable (login works, unlock refused, another route works); PRF output present in the request
 (`INVALID`, nothing persisted); synced credential restore on each platform; counter regression; BE
 flip; revocation followed by assertion.
@@ -589,27 +636,24 @@ Keyring tests: CAS conflict and merge; rotation dropping old wrappers; `LAST_UNL
 and on remove; rollback rejection on the client.
 
 OTP-only takeover: a different device that proves the number gets ciphertext but cannot unlock,
-bind or remove.
+bind or remove on the victim's account; redeeming the ticket for its own account moves the number,
+and the victim keeps its keyring and other methods.
 
 ## Open questions
 
-1. **Phone number reassignment.** v2 never displaces a phone binding. Without displacement, a
-   recycled number cannot start a new account until the old owner removes it. A safe displacement
-   flow (for example, a pending claim with a cooling-off period that the old account's enrolled
-   devices can veto) needs a notification channel that login does not have. This needs a product
-   decision.
-2. **Two prompts on discoverable passkey recovery.** WebAuthn `evalByCredential` requires
-   `allowCredentials`, so a per-credential random PRF input forces a second assertion when the
-   device knows nothing. The alternative is a fixed public `eval.first` input for every credential,
-   which would allow a single prompt but contradicts the handoff's "random per-credential PRF
-   input". This doc follows the handoff.
+1. **Phone number reassignment.** *Decided:* a verified OTP redeemed via CreateAccount or Bind
+   moves the number immediately (§5.7), even if the old account is left with zero methods. A
+   cooling-off claim that the old account's devices could veto would need a notification channel
+   login does not have.
+2. **PRF input.** *Decided:* a fixed, domain-separated input `SHA-256("social/login/v2/passkey-prf/v1")`
+   for every credential (§2.3), replacing the handoff's per-credential random input, so discoverable
+   recovery unlocks in one prompt. The per-credential `prf_salt` fields are reserved in the proto.
 3. **ktcrypto primitives.** The `ktcrypto` 0.0.8 sources expose `AES.GCM.encrypt(key, data)`
    without AAD, and no HMAC or HKDF. The KMP client needs AES-256-GCM with AAD and an explicit
    nonce layout, plus HKDF-SHA256. They should be added to ktcrypto (as a published release, not by
    republishing an existing version) or provided in the client module. 0.0.9 has not been checked.
-4. **Plaintext subjects at rest.** Like v1, `MethodRecord.subject` stores the E.164 number and the
-   provider `sub` in plaintext. Storing `HMAC(server key, kind ‖ subject)` would limit the damage of
-   a database leak, but adds a deployment secret whose loss orphans every binding.
+4. **Subjects at rest.** *Decided:* subjects are stored as a versioned HMAC (§6.1), never in
+   plaintext. The cost is a deployment secret whose loss orphans every binding.
 5. **Trusted-device transfer and independent recovery** (for example a recovery code wrapper) are
    referenced by the handoff and are not part of this proto. A recovery-code route would be a new
    `UnlockKind`. The server rules in §5.10 already handle it generically.

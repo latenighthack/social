@@ -256,7 +256,8 @@ const (
 	// user-synced) key storage: iCloud Keychain, Android Block Store / Keystore, or equivalent.
 	// Reached after any login method (Apple, Google, phone); the login only fetches the ciphertext.
 	UnlockKind_UNLOCK_KIND_PLATFORM_SECRET UnlockKind = 1
-	// KEK from the WebAuthn PRF output of one passkey credential, evaluated on `prf_salt`.
+	// KEK from the WebAuthn PRF output of one passkey credential, evaluated on the fixed protocol PRF
+	// input SHA-256("social/login/v2/passkey-prf/v1") (the same for every credential).
 	UnlockKind_UNLOCK_KIND_PASSKEY_PRF UnlockKind = 2
 )
 
@@ -633,10 +634,6 @@ type PasskeyInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The credential's raw id (also the method subject). Not secret; high entropy.
 	CredentialId []byte `protobuf:"bytes,1,opt,name=credential_id,json=credentialId,proto3" json:"credential_id,omitempty"`
-	// The per-credential random 32-byte PRF input (WebAuthn `prf.eval.first`). Not secret: the PRF
-	// output depends on the authenticator-held credential secret, which never leaves it. Stable for
-	// the life of the credential.
-	PrfSalt []byte `protobuf:"bytes,2,opt,name=prf_salt,json=prfSalt,proto3" json:"prf_salt,omitempty"`
 	// The account holds a PASSKEY_PRF wrapper for this credential at the current root generation.
 	HasUnlock bool `protobuf:"varint,3,opt,name=has_unlock,json=hasUnlock,proto3" json:"has_unlock,omitempty"`
 	// WebAuthn BE / BS flags from the last verified ceremony (synced passkey indicators).
@@ -679,13 +676,6 @@ func (*PasskeyInfo) Descriptor() ([]byte, []int) {
 func (x *PasskeyInfo) GetCredentialId() []byte {
 	if x != nil {
 		return x.CredentialId
-	}
-	return nil
-}
-
-func (x *PasskeyInfo) GetPrfSalt() []byte {
-	if x != nil {
-		return x.PrfSalt
 	}
 	return nil
 }
@@ -1720,10 +1710,8 @@ type BeginPasskeyRegistrationResponse struct {
 	CeremonyId []byte `protobuf:"bytes,2,opt,name=ceremony_id,json=ceremonyId,proto3" json:"ceremony_id,omitempty"`
 	// PublicKeyCredentialCreationOptionsJSON (WebAuthn L3, base64url binary fields): the inner
 	// `publicKey` object of go-webauthn's CredentialCreation. Carries no PRF extension; the client
-	// adds `prf.eval.first = prf_salt` itself.
-	OptionsJson string `protobuf:"bytes,3,opt,name=options_json,json=optionsJson,proto3" json:"options_json,omitempty"`
-	// The random 32-byte PRF input this credential will use for its whole life. Not secret.
-	PrfSalt       []byte `protobuf:"bytes,4,opt,name=prf_salt,json=prfSalt,proto3" json:"prf_salt,omitempty"`
+	// adds `prf.eval.first = SHA-256("social/login/v2/passkey-prf/v1")` itself.
+	OptionsJson   string `protobuf:"bytes,3,opt,name=options_json,json=optionsJson,proto3" json:"options_json,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1777,13 +1765,6 @@ func (x *BeginPasskeyRegistrationResponse) GetOptionsJson() string {
 		return x.OptionsJson
 	}
 	return ""
-}
-
-func (x *BeginPasskeyRegistrationResponse) GetPrfSalt() []byte {
-	if x != nil {
-		return x.PrfSalt
-	}
-	return nil
 }
 
 type FinishPasskeyRegistrationRequest struct {
@@ -1845,8 +1826,8 @@ func (x *FinishPasskeyRegistrationRequest) GetCredentialJson() string {
 type BeginPasskeyAssertionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Optional credential ids the client already knows (e.g. from a prior discoverable assertion or a
-	// ListMethods). When set they become allowCredentials and `prf_inputs` is filled, so a single
-	// ceremony can also evaluate PRF (evalByCredential). Empty = discoverable (usernameless) login.
+	// ListMethods). When set they become allowCredentials. Empty = discoverable (usernameless) login.
+	// Either way the client may evaluate PRF on the fixed input in the same ceremony.
 	CredentialIds [][]byte `protobuf:"bytes,1,rep,name=credential_ids,json=credentialIds,proto3" json:"credential_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1895,10 +1876,7 @@ type BeginPasskeyAssertionResponse struct {
 	CeremonyId []byte                 `protobuf:"bytes,2,opt,name=ceremony_id,json=ceremonyId,proto3" json:"ceremony_id,omitempty"`
 	// PublicKeyCredentialRequestOptionsJSON: the inner `publicKey` object of go-webauthn's
 	// CredentialAssertion. Carries no PRF extension.
-	OptionsJson string `protobuf:"bytes,3,opt,name=options_json,json=optionsJson,proto3" json:"options_json,omitempty"`
-	// For each known requested credential, its stable PRF input, for the client's
-	// prf.evalByCredential. Unknown ids are silently omitted.
-	PrfInputs     []*BeginPasskeyAssertionResponse_PrfInput `protobuf:"bytes,4,rep,name=prf_inputs,json=prfInputs,proto3" json:"prf_inputs,omitempty"`
+	OptionsJson   string `protobuf:"bytes,3,opt,name=options_json,json=optionsJson,proto3" json:"options_json,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1952,13 +1930,6 @@ func (x *BeginPasskeyAssertionResponse) GetOptionsJson() string {
 		return x.OptionsJson
 	}
 	return ""
-}
-
-func (x *BeginPasskeyAssertionResponse) GetPrfInputs() []*BeginPasskeyAssertionResponse_PrfInput {
-	if x != nil {
-		return x.PrfInputs
-	}
-	return nil
 }
 
 type FinishPasskeyAssertionRequest struct {
@@ -2020,12 +1991,14 @@ func (x *FinishPasskeyAssertionRequest) GetCredentialJson() string {
 type AuthenticateResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Result LoginResult            `protobuf:"varint,1,opt,name=result,proto3,enum=com.latenighthack.social.login.v2.LoginResult" json:"result,omitempty"`
-	// NEEDS_BINDING only: 32 random bytes authorizing one CreateAccount or Bind of the just-proven
-	// method, short-lived and single-use. A bearer secret: never logged, never persisted by clients.
+	// NEEDS_BINDING, and phone OK: 32 random bytes authorizing one CreateAccount or Bind of the
+	// just-proven method, short-lived and single-use. For a phone number already bound to another
+	// account, redeeming it MOVES the number to the redeeming account (see the doc, "Phone number
+	// reassignment"). A bearer secret: never logged, never persisted by clients.
 	BindTicket                 []byte `protobuf:"bytes,2,opt,name=bind_ticket,json=bindTicket,proto3" json:"bind_ticket,omitempty"`
 	BindTicketExpiresInSeconds int64  `protobuf:"varint,3,opt,name=bind_ticket_expires_in_seconds,json=bindTicketExpiresInSeconds,proto3" json:"bind_ticket_expires_in_seconds,omitempty"`
 	// OK: the bound method that was proven. NEEDS_BINDING: the pending method, with its pre-assigned
-	// method_id (and, for passkeys, credential_id and prf_salt) so the client can build that method's
+	// method_id (and, for passkeys, credential_id) so the client can build that method's
 	// wrapper before binding.
 	Method *MethodInfo `protobuf:"bytes,4,opt,name=method,proto3" json:"method,omitempty"`
 	// OK only: the account's ciphertext. Alone it decrypts nothing.
@@ -2808,58 +2781,6 @@ func (x *Keyring_KeyringSecret) GetRetired() bool {
 	return false
 }
 
-type BeginPasskeyAssertionResponse_PrfInput struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CredentialId  []byte                 `protobuf:"bytes,1,opt,name=credential_id,json=credentialId,proto3" json:"credential_id,omitempty"`
-	PrfSalt       []byte                 `protobuf:"bytes,2,opt,name=prf_salt,json=prfSalt,proto3" json:"prf_salt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *BeginPasskeyAssertionResponse_PrfInput) Reset() {
-	*x = BeginPasskeyAssertionResponse_PrfInput{}
-	mi := &file_login_v2_login_service_proto_msgTypes[40]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *BeginPasskeyAssertionResponse_PrfInput) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*BeginPasskeyAssertionResponse_PrfInput) ProtoMessage() {}
-
-func (x *BeginPasskeyAssertionResponse_PrfInput) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[40]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use BeginPasskeyAssertionResponse_PrfInput.ProtoReflect.Descriptor instead.
-func (*BeginPasskeyAssertionResponse_PrfInput) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{24, 0}
-}
-
-func (x *BeginPasskeyAssertionResponse_PrfInput) GetCredentialId() []byte {
-	if x != nil {
-		return x.CredentialId
-	}
-	return nil
-}
-
-func (x *BeginPasskeyAssertionResponse_PrfInput) GetPrfSalt() []byte {
-	if x != nil {
-		return x.PrfSalt
-	}
-	return nil
-}
-
 var File_login_v2_login_service_proto protoreflect.FileDescriptor
 
 const file_login_v2_login_service_proto_rawDesc = "" +
@@ -2893,14 +2814,13 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\x05label\x18\x03 \x01(\tR\x05label\x12*\n" +
 	"\x11created_at_millis\x18\x04 \x01(\x03R\x0fcreatedAtMillis\x12-\n" +
 	"\x13last_used_at_millis\x18\x05 \x01(\x03R\x10lastUsedAtMillis\x12H\n" +
-	"\apasskey\x18\x06 \x01(\v2..com.latenighthack.social.login.v2.PasskeyInfoR\apasskey\"\xb8\x01\n" +
+	"\apasskey\x18\x06 \x01(\v2..com.latenighthack.social.login.v2.PasskeyInfoR\apasskey\"\xad\x01\n" +
 	"\vPasskeyInfo\x12#\n" +
-	"\rcredential_id\x18\x01 \x01(\fR\fcredentialId\x12\x19\n" +
-	"\bprf_salt\x18\x02 \x01(\fR\aprfSalt\x12\x1d\n" +
+	"\rcredential_id\x18\x01 \x01(\fR\fcredentialId\x12\x1d\n" +
 	"\n" +
 	"has_unlock\x18\x03 \x01(\bR\thasUnlock\x12'\n" +
 	"\x0fbackup_eligible\x18\x04 \x01(\bR\x0ebackupEligible\x12!\n" +
-	"\fbackup_state\x18\x05 \x01(\bR\vbackupState\"f\n" +
+	"\fbackup_state\x18\x05 \x01(\bR\vbackupStateJ\x04\b\x02\x10\x03R\bprf_salt\"f\n" +
 	"\x0eProfilePrefill\x12!\n" +
 	"\fdisplay_name\x18\x01 \x01(\tR\vdisplayName\x12\x1b\n" +
 	"\tphoto_url\x18\x02 \x01(\tR\bphotoUrl\x12\x14\n" +
@@ -2966,29 +2886,24 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\x0edefault_region\x18\x02 \x01(\tR\rdefaultRegion\x12\x12\n" +
 	"\x04code\x18\x03 \x01(\tR\x04code\"D\n" +
 	"\x1fBeginPasskeyRegistrationRequest\x12!\n" +
-	"\fdisplay_name\x18\x01 \x01(\tR\vdisplayName\"\xc9\x01\n" +
+	"\fdisplay_name\x18\x01 \x01(\tR\vdisplayName\"\xbe\x01\n" +
 	" BeginPasskeyRegistrationResponse\x12F\n" +
 	"\x06result\x18\x01 \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x06result\x12\x1f\n" +
 	"\vceremony_id\x18\x02 \x01(\fR\n" +
 	"ceremonyId\x12!\n" +
-	"\foptions_json\x18\x03 \x01(\tR\voptionsJson\x12\x19\n" +
-	"\bprf_salt\x18\x04 \x01(\fR\aprfSalt\"l\n" +
+	"\foptions_json\x18\x03 \x01(\tR\voptionsJsonJ\x04\b\x04\x10\x05R\bprf_salt\"l\n" +
 	" FinishPasskeyRegistrationRequest\x12\x1f\n" +
 	"\vceremony_id\x18\x01 \x01(\fR\n" +
 	"ceremonyId\x12'\n" +
 	"\x0fcredential_json\x18\x02 \x01(\tR\x0ecredentialJson\"E\n" +
 	"\x1cBeginPasskeyAssertionRequest\x12%\n" +
-	"\x0ecredential_ids\x18\x01 \x03(\fR\rcredentialIds\"\xe1\x02\n" +
+	"\x0ecredential_ids\x18\x01 \x03(\fR\rcredentialIds\"\xbd\x01\n" +
 	"\x1dBeginPasskeyAssertionResponse\x12F\n" +
 	"\x06result\x18\x01 \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x06result\x12\x1f\n" +
 	"\vceremony_id\x18\x02 \x01(\fR\n" +
 	"ceremonyId\x12!\n" +
-	"\foptions_json\x18\x03 \x01(\tR\voptionsJson\x12h\n" +
-	"\n" +
-	"prf_inputs\x18\x04 \x03(\v2I.com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.PrfInputR\tprfInputs\x1aJ\n" +
-	"\bPrfInput\x12#\n" +
-	"\rcredential_id\x18\x01 \x01(\fR\fcredentialId\x12\x19\n" +
-	"\bprf_salt\x18\x02 \x01(\fR\aprfSalt\"i\n" +
+	"\foptions_json\x18\x03 \x01(\tR\voptionsJsonJ\x04\b\x04\x10\x05R\n" +
+	"prf_inputs\"i\n" +
 	"\x1dFinishPasskeyAssertionRequest\x12\x1f\n" +
 	"\vceremony_id\x18\x01 \x01(\fR\n" +
 	"ceremonyId\x12'\n" +
@@ -3102,54 +3017,53 @@ func file_login_v2_login_service_proto_rawDescGZIP() []byte {
 }
 
 var file_login_v2_login_service_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_login_v2_login_service_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
+var file_login_v2_login_service_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_login_v2_login_service_proto_goTypes = []any{
-	(MethodKind)(0),                                // 0: com.latenighthack.social.login.v2.MethodKind
-	(LoginResult)(0),                               // 1: com.latenighthack.social.login.v2.LoginResult
-	(NoncePurpose)(0),                              // 2: com.latenighthack.social.login.v2.NoncePurpose
-	(UnlockKind)(0),                                // 3: com.latenighthack.social.login.v2.UnlockKind
-	(*KeyringEnvelope)(nil),                        // 4: com.latenighthack.social.login.v2.KeyringEnvelope
-	(*RootWrapper)(nil),                            // 5: com.latenighthack.social.login.v2.RootWrapper
-	(*WrappedKeyring)(nil),                         // 6: com.latenighthack.social.login.v2.WrappedKeyring
-	(*MethodInfo)(nil),                             // 7: com.latenighthack.social.login.v2.MethodInfo
-	(*PasskeyInfo)(nil),                            // 8: com.latenighthack.social.login.v2.PasskeyInfo
-	(*ProfilePrefill)(nil),                         // 9: com.latenighthack.social.login.v2.ProfilePrefill
-	(*Keyring)(nil),                                // 10: com.latenighthack.social.login.v2.Keyring
-	(*AccountAuthorization)(nil),                   // 11: com.latenighthack.social.login.v2.AccountAuthorization
-	(*CreateAccountOperation)(nil),                 // 12: com.latenighthack.social.login.v2.CreateAccountOperation
-	(*BindOperation)(nil),                          // 13: com.latenighthack.social.login.v2.BindOperation
-	(*ListMethodsOperation)(nil),                   // 14: com.latenighthack.social.login.v2.ListMethodsOperation
-	(*RemoveMethodOperation)(nil),                  // 15: com.latenighthack.social.login.v2.RemoveMethodOperation
-	(*PutWrappedKeyringOperation)(nil),             // 16: com.latenighthack.social.login.v2.PutWrappedKeyringOperation
-	(*GetWrappedKeyringOperation)(nil),             // 17: com.latenighthack.social.login.v2.GetWrappedKeyringOperation
-	(*RequestNonceRequest)(nil),                    // 18: com.latenighthack.social.login.v2.RequestNonceRequest
-	(*RequestNonceResponse)(nil),                   // 19: com.latenighthack.social.login.v2.RequestNonceResponse
-	(*AuthenticateSocialRequest)(nil),              // 20: com.latenighthack.social.login.v2.AuthenticateSocialRequest
-	(*StartPhoneCodeRequest)(nil),                  // 21: com.latenighthack.social.login.v2.StartPhoneCodeRequest
-	(*StartPhoneCodeResponse)(nil),                 // 22: com.latenighthack.social.login.v2.StartPhoneCodeResponse
-	(*VerifyPhoneCodeRequest)(nil),                 // 23: com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
-	(*BeginPasskeyRegistrationRequest)(nil),        // 24: com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
-	(*BeginPasskeyRegistrationResponse)(nil),       // 25: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
-	(*FinishPasskeyRegistrationRequest)(nil),       // 26: com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
-	(*BeginPasskeyAssertionRequest)(nil),           // 27: com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
-	(*BeginPasskeyAssertionResponse)(nil),          // 28: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
-	(*FinishPasskeyAssertionRequest)(nil),          // 29: com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
-	(*AuthenticateResponse)(nil),                   // 30: com.latenighthack.social.login.v2.AuthenticateResponse
-	(*CreateAccountRequest)(nil),                   // 31: com.latenighthack.social.login.v2.CreateAccountRequest
-	(*CreateAccountResponse)(nil),                  // 32: com.latenighthack.social.login.v2.CreateAccountResponse
-	(*BindRequest)(nil),                            // 33: com.latenighthack.social.login.v2.BindRequest
-	(*BindResponse)(nil),                           // 34: com.latenighthack.social.login.v2.BindResponse
-	(*ListMethodsRequest)(nil),                     // 35: com.latenighthack.social.login.v2.ListMethodsRequest
-	(*ListMethodsResponse)(nil),                    // 36: com.latenighthack.social.login.v2.ListMethodsResponse
-	(*RemoveMethodRequest)(nil),                    // 37: com.latenighthack.social.login.v2.RemoveMethodRequest
-	(*RemoveMethodResponse)(nil),                   // 38: com.latenighthack.social.login.v2.RemoveMethodResponse
-	(*PutWrappedKeyringRequest)(nil),               // 39: com.latenighthack.social.login.v2.PutWrappedKeyringRequest
-	(*PutWrappedKeyringResponse)(nil),              // 40: com.latenighthack.social.login.v2.PutWrappedKeyringResponse
-	(*GetWrappedKeyringRequest)(nil),               // 41: com.latenighthack.social.login.v2.GetWrappedKeyringRequest
-	(*GetWrappedKeyringResponse)(nil),              // 42: com.latenighthack.social.login.v2.GetWrappedKeyringResponse
-	(*Keyring_KeyringSecret)(nil),                  // 43: com.latenighthack.social.login.v2.Keyring.KeyringSecret
-	(*BeginPasskeyAssertionResponse_PrfInput)(nil), // 44: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.PrfInput
-	(*v1.SignedContent)(nil),                       // 45: com.latenighthack.social.common.v1.SignedContent
+	(MethodKind)(0),                          // 0: com.latenighthack.social.login.v2.MethodKind
+	(LoginResult)(0),                         // 1: com.latenighthack.social.login.v2.LoginResult
+	(NoncePurpose)(0),                        // 2: com.latenighthack.social.login.v2.NoncePurpose
+	(UnlockKind)(0),                          // 3: com.latenighthack.social.login.v2.UnlockKind
+	(*KeyringEnvelope)(nil),                  // 4: com.latenighthack.social.login.v2.KeyringEnvelope
+	(*RootWrapper)(nil),                      // 5: com.latenighthack.social.login.v2.RootWrapper
+	(*WrappedKeyring)(nil),                   // 6: com.latenighthack.social.login.v2.WrappedKeyring
+	(*MethodInfo)(nil),                       // 7: com.latenighthack.social.login.v2.MethodInfo
+	(*PasskeyInfo)(nil),                      // 8: com.latenighthack.social.login.v2.PasskeyInfo
+	(*ProfilePrefill)(nil),                   // 9: com.latenighthack.social.login.v2.ProfilePrefill
+	(*Keyring)(nil),                          // 10: com.latenighthack.social.login.v2.Keyring
+	(*AccountAuthorization)(nil),             // 11: com.latenighthack.social.login.v2.AccountAuthorization
+	(*CreateAccountOperation)(nil),           // 12: com.latenighthack.social.login.v2.CreateAccountOperation
+	(*BindOperation)(nil),                    // 13: com.latenighthack.social.login.v2.BindOperation
+	(*ListMethodsOperation)(nil),             // 14: com.latenighthack.social.login.v2.ListMethodsOperation
+	(*RemoveMethodOperation)(nil),            // 15: com.latenighthack.social.login.v2.RemoveMethodOperation
+	(*PutWrappedKeyringOperation)(nil),       // 16: com.latenighthack.social.login.v2.PutWrappedKeyringOperation
+	(*GetWrappedKeyringOperation)(nil),       // 17: com.latenighthack.social.login.v2.GetWrappedKeyringOperation
+	(*RequestNonceRequest)(nil),              // 18: com.latenighthack.social.login.v2.RequestNonceRequest
+	(*RequestNonceResponse)(nil),             // 19: com.latenighthack.social.login.v2.RequestNonceResponse
+	(*AuthenticateSocialRequest)(nil),        // 20: com.latenighthack.social.login.v2.AuthenticateSocialRequest
+	(*StartPhoneCodeRequest)(nil),            // 21: com.latenighthack.social.login.v2.StartPhoneCodeRequest
+	(*StartPhoneCodeResponse)(nil),           // 22: com.latenighthack.social.login.v2.StartPhoneCodeResponse
+	(*VerifyPhoneCodeRequest)(nil),           // 23: com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
+	(*BeginPasskeyRegistrationRequest)(nil),  // 24: com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
+	(*BeginPasskeyRegistrationResponse)(nil), // 25: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
+	(*FinishPasskeyRegistrationRequest)(nil), // 26: com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
+	(*BeginPasskeyAssertionRequest)(nil),     // 27: com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
+	(*BeginPasskeyAssertionResponse)(nil),    // 28: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
+	(*FinishPasskeyAssertionRequest)(nil),    // 29: com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
+	(*AuthenticateResponse)(nil),             // 30: com.latenighthack.social.login.v2.AuthenticateResponse
+	(*CreateAccountRequest)(nil),             // 31: com.latenighthack.social.login.v2.CreateAccountRequest
+	(*CreateAccountResponse)(nil),            // 32: com.latenighthack.social.login.v2.CreateAccountResponse
+	(*BindRequest)(nil),                      // 33: com.latenighthack.social.login.v2.BindRequest
+	(*BindResponse)(nil),                     // 34: com.latenighthack.social.login.v2.BindResponse
+	(*ListMethodsRequest)(nil),               // 35: com.latenighthack.social.login.v2.ListMethodsRequest
+	(*ListMethodsResponse)(nil),              // 36: com.latenighthack.social.login.v2.ListMethodsResponse
+	(*RemoveMethodRequest)(nil),              // 37: com.latenighthack.social.login.v2.RemoveMethodRequest
+	(*RemoveMethodResponse)(nil),             // 38: com.latenighthack.social.login.v2.RemoveMethodResponse
+	(*PutWrappedKeyringRequest)(nil),         // 39: com.latenighthack.social.login.v2.PutWrappedKeyringRequest
+	(*PutWrappedKeyringResponse)(nil),        // 40: com.latenighthack.social.login.v2.PutWrappedKeyringResponse
+	(*GetWrappedKeyringRequest)(nil),         // 41: com.latenighthack.social.login.v2.GetWrappedKeyringRequest
+	(*GetWrappedKeyringResponse)(nil),        // 42: com.latenighthack.social.login.v2.GetWrappedKeyringResponse
+	(*Keyring_KeyringSecret)(nil),            // 43: com.latenighthack.social.login.v2.Keyring.KeyringSecret
+	(*v1.SignedContent)(nil),                 // 44: com.latenighthack.social.common.v1.SignedContent
 }
 var file_login_v2_login_service_proto_depIdxs = []int32{
 	3,  // 0: com.latenighthack.social.login.v2.RootWrapper.kind:type_name -> com.latenighthack.social.login.v2.UnlockKind
@@ -3175,60 +3089,59 @@ var file_login_v2_login_service_proto_depIdxs = []int32{
 	1,  // 20: com.latenighthack.social.login.v2.StartPhoneCodeResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
 	1,  // 21: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
 	1,  // 22: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	44, // 23: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.prf_inputs:type_name -> com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.PrfInput
-	1,  // 24: com.latenighthack.social.login.v2.AuthenticateResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 25: com.latenighthack.social.login.v2.AuthenticateResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	6,  // 26: com.latenighthack.social.login.v2.AuthenticateResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
-	9,  // 27: com.latenighthack.social.login.v2.AuthenticateResponse.prefill:type_name -> com.latenighthack.social.login.v2.ProfilePrefill
-	45, // 28: com.latenighthack.social.login.v2.CreateAccountRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 29: com.latenighthack.social.login.v2.CreateAccountResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 30: com.latenighthack.social.login.v2.CreateAccountResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	45, // 31: com.latenighthack.social.login.v2.BindRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 32: com.latenighthack.social.login.v2.BindResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 33: com.latenighthack.social.login.v2.BindResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	45, // 34: com.latenighthack.social.login.v2.ListMethodsRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 35: com.latenighthack.social.login.v2.ListMethodsResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 36: com.latenighthack.social.login.v2.ListMethodsResponse.methods:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	45, // 37: com.latenighthack.social.login.v2.RemoveMethodRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 38: com.latenighthack.social.login.v2.RemoveMethodResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	45, // 39: com.latenighthack.social.login.v2.PutWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 40: com.latenighthack.social.login.v2.PutWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	45, // 41: com.latenighthack.social.login.v2.GetWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 42: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	6,  // 43: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
-	18, // 44: com.latenighthack.social.login.v2.Login.RequestNonce:input_type -> com.latenighthack.social.login.v2.RequestNonceRequest
-	20, // 45: com.latenighthack.social.login.v2.Login.AuthenticateSocial:input_type -> com.latenighthack.social.login.v2.AuthenticateSocialRequest
-	21, // 46: com.latenighthack.social.login.v2.Login.StartPhoneCode:input_type -> com.latenighthack.social.login.v2.StartPhoneCodeRequest
-	23, // 47: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:input_type -> com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
-	24, // 48: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
-	26, // 49: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
-	27, // 50: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
-	29, // 51: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
-	31, // 52: com.latenighthack.social.login.v2.Login.CreateAccount:input_type -> com.latenighthack.social.login.v2.CreateAccountRequest
-	33, // 53: com.latenighthack.social.login.v2.Login.Bind:input_type -> com.latenighthack.social.login.v2.BindRequest
-	35, // 54: com.latenighthack.social.login.v2.Login.ListMethods:input_type -> com.latenighthack.social.login.v2.ListMethodsRequest
-	37, // 55: com.latenighthack.social.login.v2.Login.RemoveMethod:input_type -> com.latenighthack.social.login.v2.RemoveMethodRequest
-	39, // 56: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:input_type -> com.latenighthack.social.login.v2.PutWrappedKeyringRequest
-	41, // 57: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:input_type -> com.latenighthack.social.login.v2.GetWrappedKeyringRequest
-	19, // 58: com.latenighthack.social.login.v2.Login.RequestNonce:output_type -> com.latenighthack.social.login.v2.RequestNonceResponse
-	30, // 59: com.latenighthack.social.login.v2.Login.AuthenticateSocial:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	22, // 60: com.latenighthack.social.login.v2.Login.StartPhoneCode:output_type -> com.latenighthack.social.login.v2.StartPhoneCodeResponse
-	30, // 61: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	25, // 62: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
-	30, // 63: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	28, // 64: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
-	30, // 65: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	32, // 66: com.latenighthack.social.login.v2.Login.CreateAccount:output_type -> com.latenighthack.social.login.v2.CreateAccountResponse
-	34, // 67: com.latenighthack.social.login.v2.Login.Bind:output_type -> com.latenighthack.social.login.v2.BindResponse
-	36, // 68: com.latenighthack.social.login.v2.Login.ListMethods:output_type -> com.latenighthack.social.login.v2.ListMethodsResponse
-	38, // 69: com.latenighthack.social.login.v2.Login.RemoveMethod:output_type -> com.latenighthack.social.login.v2.RemoveMethodResponse
-	40, // 70: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:output_type -> com.latenighthack.social.login.v2.PutWrappedKeyringResponse
-	42, // 71: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:output_type -> com.latenighthack.social.login.v2.GetWrappedKeyringResponse
-	58, // [58:72] is the sub-list for method output_type
-	44, // [44:58] is the sub-list for method input_type
-	44, // [44:44] is the sub-list for extension type_name
-	44, // [44:44] is the sub-list for extension extendee
-	0,  // [0:44] is the sub-list for field type_name
+	1,  // 23: com.latenighthack.social.login.v2.AuthenticateResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 24: com.latenighthack.social.login.v2.AuthenticateResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	6,  // 25: com.latenighthack.social.login.v2.AuthenticateResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
+	9,  // 26: com.latenighthack.social.login.v2.AuthenticateResponse.prefill:type_name -> com.latenighthack.social.login.v2.ProfilePrefill
+	44, // 27: com.latenighthack.social.login.v2.CreateAccountRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 28: com.latenighthack.social.login.v2.CreateAccountResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 29: com.latenighthack.social.login.v2.CreateAccountResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	44, // 30: com.latenighthack.social.login.v2.BindRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 31: com.latenighthack.social.login.v2.BindResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 32: com.latenighthack.social.login.v2.BindResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	44, // 33: com.latenighthack.social.login.v2.ListMethodsRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 34: com.latenighthack.social.login.v2.ListMethodsResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 35: com.latenighthack.social.login.v2.ListMethodsResponse.methods:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	44, // 36: com.latenighthack.social.login.v2.RemoveMethodRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 37: com.latenighthack.social.login.v2.RemoveMethodResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	44, // 38: com.latenighthack.social.login.v2.PutWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 39: com.latenighthack.social.login.v2.PutWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	44, // 40: com.latenighthack.social.login.v2.GetWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 41: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	6,  // 42: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
+	18, // 43: com.latenighthack.social.login.v2.Login.RequestNonce:input_type -> com.latenighthack.social.login.v2.RequestNonceRequest
+	20, // 44: com.latenighthack.social.login.v2.Login.AuthenticateSocial:input_type -> com.latenighthack.social.login.v2.AuthenticateSocialRequest
+	21, // 45: com.latenighthack.social.login.v2.Login.StartPhoneCode:input_type -> com.latenighthack.social.login.v2.StartPhoneCodeRequest
+	23, // 46: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:input_type -> com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
+	24, // 47: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
+	26, // 48: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
+	27, // 49: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
+	29, // 50: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
+	31, // 51: com.latenighthack.social.login.v2.Login.CreateAccount:input_type -> com.latenighthack.social.login.v2.CreateAccountRequest
+	33, // 52: com.latenighthack.social.login.v2.Login.Bind:input_type -> com.latenighthack.social.login.v2.BindRequest
+	35, // 53: com.latenighthack.social.login.v2.Login.ListMethods:input_type -> com.latenighthack.social.login.v2.ListMethodsRequest
+	37, // 54: com.latenighthack.social.login.v2.Login.RemoveMethod:input_type -> com.latenighthack.social.login.v2.RemoveMethodRequest
+	39, // 55: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:input_type -> com.latenighthack.social.login.v2.PutWrappedKeyringRequest
+	41, // 56: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:input_type -> com.latenighthack.social.login.v2.GetWrappedKeyringRequest
+	19, // 57: com.latenighthack.social.login.v2.Login.RequestNonce:output_type -> com.latenighthack.social.login.v2.RequestNonceResponse
+	30, // 58: com.latenighthack.social.login.v2.Login.AuthenticateSocial:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	22, // 59: com.latenighthack.social.login.v2.Login.StartPhoneCode:output_type -> com.latenighthack.social.login.v2.StartPhoneCodeResponse
+	30, // 60: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	25, // 61: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
+	30, // 62: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	28, // 63: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
+	30, // 64: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	32, // 65: com.latenighthack.social.login.v2.Login.CreateAccount:output_type -> com.latenighthack.social.login.v2.CreateAccountResponse
+	34, // 66: com.latenighthack.social.login.v2.Login.Bind:output_type -> com.latenighthack.social.login.v2.BindResponse
+	36, // 67: com.latenighthack.social.login.v2.Login.ListMethods:output_type -> com.latenighthack.social.login.v2.ListMethodsResponse
+	38, // 68: com.latenighthack.social.login.v2.Login.RemoveMethod:output_type -> com.latenighthack.social.login.v2.RemoveMethodResponse
+	40, // 69: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:output_type -> com.latenighthack.social.login.v2.PutWrappedKeyringResponse
+	42, // 70: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:output_type -> com.latenighthack.social.login.v2.GetWrappedKeyringResponse
+	57, // [57:71] is the sub-list for method output_type
+	43, // [43:57] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_login_v2_login_service_proto_init() }
@@ -3250,7 +3163,7 @@ func file_login_v2_login_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_login_v2_login_service_proto_rawDesc), len(file_login_v2_login_service_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   41,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

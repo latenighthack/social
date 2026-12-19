@@ -33,8 +33,9 @@ message MethodRecord {
   // Indexed; foreign key to AccountRecord.
   bytes account_id = 2;
   MethodKind kind = 3;
-  // APPLE / GOOGLE: the verified `sub` (UTF-8). PHONE: the E.164 number (UTF-8). PASSKEY: the
-  // credential raw id. Never returned to clients, never logged, never used as a mail locator.
+  // The keyed identifier HMAC-SHA256(identifier key, PAE("social/login/v2/subject", i64(kind), id))
+  // where id is the verified `sub` (APPLE / GOOGLE), the E.164 number (PHONE) or the credential raw
+  // id (PASSKEY). The plaintext identifier is never stored. Never returned, never logged.
   bytes subject = 4;
   // MethodInfo.label (already redacted).
   string label = 5;
@@ -42,6 +43,9 @@ message MethodRecord {
   int64 last_used_at_millis = 7;
   // PASSKEY only.
   PasskeyCredentialRecord passkey = 8;
+  // Version of the identifier key `subject` was computed under. Lookups try the current key, then
+  // previous keys, and re-key a row found under an old key.
+  int32 subject_key_version = 9;
 }
 
 // A verified WebAuthn credential. Public data only.
@@ -55,8 +59,9 @@ message PasskeyCredentialRecord {
   int64 sign_count = 5;
   // The random WebAuthn user.id issued for this credential's registration (never the account id).
   bytes user_handle = 6;
-  // Random 32-byte PRF input (PasskeyInfo.prf_salt). Not secret.
-  bytes prf_salt = 7;
+  // Field 7 (a per-credential PRF input) was removed before release; the PRF input is fixed.
+  reserved 7;
+  reserved "prf_salt";
   bool backup_eligible = 8;
   bool backup_state = 9;
   repeated string transports = 10;
@@ -78,10 +83,15 @@ message NonceRecord {
   int64 expiry_millis = 3;
 }
 
-// A pending phone challenge, keyed by the E.164 number (one live challenge per number; a new
-// start replaces the code but not the send counters).
+// A pending phone challenge, keyed by the number's keyed identifier (one live challenge per number;
+// a new start replaces the code but not the send counters). The row outlives a used or expired code
+// until the send window ends, so the counters survive.
 message PhoneChallengeRecord {
-  string phone_e164 = 1;
+  // The plaintext number is never stored; field 1 held it in a pre-release draft.
+  reserved 1;
+  reserved "phone_e164";
+  // HMAC-SHA256(current identifier key, PAE("social/login/v2/subject", i64(METHOD_KIND_PHONE), e164)).
+  bytes phone_hash = 9;
   // HMAC-SHA256(salt, code). The code itself is never stored.
   bytes code_hash = 2;
   bytes salt = 3;
@@ -99,6 +109,7 @@ message PhoneChallengeRecord {
 message BindTicketRecord {
   bytes ticket_hash = 1;
   MethodKind kind = 2;
+  // The keyed identifier (MethodRecord.subject) under subject_key_version.
   bytes subject = 3;
   // Pre-assigned MethodRecord.method_id for the binding this ticket creates.
   bytes method_id = 4;
@@ -110,6 +121,9 @@ message BindTicketRecord {
   bytes consumed_by_account_id = 8;
   LoginResult consumed_result = 9;
   int64 consumed_at_millis = 10;
+  // The MethodInfo returned with a recorded OK, replayed to a retry by the same account.
+  MethodInfo consumed_method = 11;
+  int32 subject_key_version = 12;
 }
 
 enum CeremonyType {
@@ -127,7 +141,8 @@ message PasskeyCeremonyRecord {
   bytes session_data = 3;
   // REGISTRATION only.
   bytes user_handle = 4;
-  bytes prf_salt = 5;
+  reserved 5;
+  reserved "prf_salt";
   string display_name = 6;
   int64 expiry_millis = 7;
 }

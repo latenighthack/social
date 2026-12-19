@@ -100,7 +100,8 @@ enum UnlockKind {
   // user-synced) key storage: iCloud Keychain, Android Block Store / Keystore, or equivalent.
   // Reached after any login method (Apple, Google, phone); the login only fetches the ciphertext.
   UNLOCK_KIND_PLATFORM_SECRET = 1;
-  // KEK from the WebAuthn PRF output of one passkey credential, evaluated on `prf_salt`.
+  // KEK from the WebAuthn PRF output of one passkey credential, evaluated on the fixed protocol PRF
+  // input SHA-256("social/login/v2/passkey-prf/v1") (the same for every credential).
   UNLOCK_KIND_PASSKEY_PRF = 2;
 }
 
@@ -170,10 +171,11 @@ message MethodInfo {
 message PasskeyInfo {
   // The credential's raw id (also the method subject). Not secret; high entropy.
   bytes credential_id = 1;
-  // The per-credential random 32-byte PRF input (WebAuthn `prf.eval.first`). Not secret: the PRF
-  // output depends on the authenticator-held credential secret, which never leaves it. Stable for
-  // the life of the credential.
-  bytes prf_salt = 2;
+  // Field 2 (a per-credential random PRF input) was removed before release: every credential uses
+  // the fixed PRF input SHA-256("social/login/v2/passkey-prf/v1"), so discoverable login unlocks in
+  // one prompt.
+  reserved 2;
+  reserved "prf_salt";
   // The account holds a PASSKEY_PRF wrapper for this credential at the current root generation.
   bool has_unlock = 3;
   // WebAuthn BE / BS flags from the last verified ceremony (synced passkey indicators).
@@ -341,10 +343,11 @@ message BeginPasskeyRegistrationResponse {
   bytes ceremony_id = 2;
   // PublicKeyCredentialCreationOptionsJSON (WebAuthn L3, base64url binary fields): the inner
   // `publicKey` object of go-webauthn's CredentialCreation. Carries no PRF extension; the client
-  // adds `prf.eval.first = prf_salt` itself.
+  // adds `prf.eval.first = SHA-256("social/login/v2/passkey-prf/v1")` itself.
   string options_json = 3;
-  // The random 32-byte PRF input this credential will use for its whole life. Not secret.
-  bytes prf_salt = 4;
+  // Field 4 (a per-credential PRF input) was removed before release; the PRF input is fixed.
+  reserved 4;
+  reserved "prf_salt";
 }
 
 message FinishPasskeyRegistrationRequest {
@@ -358,8 +361,8 @@ message FinishPasskeyRegistrationRequest {
 
 message BeginPasskeyAssertionRequest {
   // Optional credential ids the client already knows (e.g. from a prior discoverable assertion or a
-  // ListMethods). When set they become allowCredentials and `prf_inputs` is filled, so a single
-  // ceremony can also evaluate PRF (evalByCredential). Empty = discoverable (usernameless) login.
+  // ListMethods). When set they become allowCredentials. Empty = discoverable (usernameless) login.
+  // Either way the client may evaluate PRF on the fixed input in the same ceremony.
   repeated bytes credential_ids = 1;
 }
 
@@ -369,14 +372,9 @@ message BeginPasskeyAssertionResponse {
   // PublicKeyCredentialRequestOptionsJSON: the inner `publicKey` object of go-webauthn's
   // CredentialAssertion. Carries no PRF extension.
   string options_json = 3;
-  // For each known requested credential, its stable PRF input, for the client's
-  // prf.evalByCredential. Unknown ids are silently omitted.
-  repeated PrfInput prf_inputs = 4;
-
-  message PrfInput {
-    bytes credential_id = 1;
-    bytes prf_salt = 2;
-  }
+  // Field 4 (per-credential PRF inputs) was removed before release; the PRF input is fixed.
+  reserved 4;
+  reserved "prf_inputs";
 }
 
 message FinishPasskeyAssertionRequest {
@@ -390,12 +388,14 @@ message FinishPasskeyAssertionRequest {
 // The result of proving a method (social, phone or passkey assertion / registration).
 message AuthenticateResponse {
   LoginResult result = 1;
-  // NEEDS_BINDING only: 32 random bytes authorizing one CreateAccount or Bind of the just-proven
-  // method, short-lived and single-use. A bearer secret: never logged, never persisted by clients.
+  // NEEDS_BINDING, and phone OK: 32 random bytes authorizing one CreateAccount or Bind of the
+  // just-proven method, short-lived and single-use. For a phone number already bound to another
+  // account, redeeming it MOVES the number to the redeeming account (see the doc, "Phone number
+  // reassignment"). A bearer secret: never logged, never persisted by clients.
   bytes bind_ticket = 2;
   int64 bind_ticket_expires_in_seconds = 3;
   // OK: the bound method that was proven. NEEDS_BINDING: the pending method, with its pre-assigned
-  // method_id (and, for passkeys, credential_id and prf_salt) so the client can build that method's
+  // method_id (and, for passkeys, credential_id) so the client can build that method's
   // wrapper before binding.
   MethodInfo method = 4;
   // OK only: the account's ciphertext. Alone it decrypts nothing.
