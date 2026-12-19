@@ -6,10 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	mrand "math/rand/v2"
 	"strconv"
 	"strings"
-	"time"
 
 	roomsv1 "github.com/latenighthack/social/go/gen/rooms/v1"
 	"github.com/latenighthack/social/go/internal/host"
@@ -66,28 +64,10 @@ func (s *service) q(query string) string {
 	return b.String()
 }
 
-// inTx runs fn in one host transaction. On SQLite a transaction that reads then writes can lose the
-// write-lock upgrade (SQLITE_BUSY / SQLITE_LOCKED, which the busy timeout does not cover), so the
-// whole attempt, already rolled back, is retried with a short jittered backoff. Postgres relies on
-// row locks instead and never retries.
+// inTx runs fn in one host transaction. The host serializes writers (BEGIN IMMEDIATE on SQLite) and
+// row-locks on Postgres, so no contention retry is needed here.
 func (s *service) inTx(ctx context.Context, fn func(host.Tx) error) error {
-	for attempt := 0; ; attempt++ {
-		err := s.deps.DB.InTx(ctx, fn)
-		if err == nil || s.deps.Dialect == host.Postgres || !sqliteContention(err) || attempt >= 300 {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(1+mrand.IntN(5+attempt/10)) * time.Millisecond):
-		}
-	}
-}
-
-func sqliteContention(err error) bool {
-	m := err.Error()
-	return strings.Contains(m, "database is locked") || strings.Contains(m, "database table is locked") ||
-		strings.Contains(m, "SQLITE_BUSY") || strings.Contains(m, "SQLITE_LOCKED")
+	return s.deps.DB.InTx(ctx, fn)
 }
 
 func (s *service) lock() string {
