@@ -23,6 +23,7 @@ const (
 	opRemoveMethod
 	opPutWrappedKeyring
 	opGetWrappedKeyring
+	opSetRecoveryCode
 )
 
 func (k opKind) matches(a *loginv2.AccountAuthorization) bool {
@@ -39,6 +40,8 @@ func (k opKind) matches(a *loginv2.AccountAuthorization) bool {
 		return a.GetPutWrappedKeyring() != nil
 	case opGetWrappedKeyring:
 		return a.GetGetWrappedKeyring() != nil
+	case opSetRecoveryCode:
+		return a.GetSetRecoveryCode() != nil
 	}
 	return false
 }

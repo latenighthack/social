@@ -33,6 +33,8 @@ const (
 	Login_RemoveMethod_FullMethodName              = "/com.latenighthack.social.login.v2.Login/RemoveMethod"
 	Login_PutWrappedKeyring_FullMethodName         = "/com.latenighthack.social.login.v2.Login/PutWrappedKeyring"
 	Login_GetWrappedKeyring_FullMethodName         = "/com.latenighthack.social.login.v2.Login/GetWrappedKeyring"
+	Login_SetRecoveryCode_FullMethodName           = "/com.latenighthack.social.login.v2.Login/SetRecoveryCode"
+	Login_RecoverWithCode_FullMethodName           = "/com.latenighthack.social.login.v2.Login/RecoverWithCode"
 )
 
 // LoginClient is the client API for Login service.
@@ -63,6 +65,11 @@ type LoginClient interface {
 	RemoveMethod(ctx context.Context, in *RemoveMethodRequest, opts ...grpc.CallOption) (*RemoveMethodResponse, error)
 	PutWrappedKeyring(ctx context.Context, in *PutWrappedKeyringRequest, opts ...grpc.CallOption) (*PutWrappedKeyringResponse, error)
 	GetWrappedKeyring(ctx context.Context, in *GetWrappedKeyringRequest, opts ...grpc.CallOption) (*GetWrappedKeyringResponse, error)
+	// Recovery code. Set (create or replace) is account-key-signed with a fresh nonce; it is removed
+	// with RemoveMethod. Recover needs only the code's lookup id and returns the account's ciphertext
+	// (OK) or INVALID for anything else, so a wrong code and an unknown one are indistinguishable.
+	SetRecoveryCode(ctx context.Context, in *SetRecoveryCodeRequest, opts ...grpc.CallOption) (*SetRecoveryCodeResponse, error)
+	RecoverWithCode(ctx context.Context, in *RecoverWithCodeRequest, opts ...grpc.CallOption) (*AuthenticateResponse, error)
 }
 
 type loginClient struct {
@@ -213,6 +220,26 @@ func (c *loginClient) GetWrappedKeyring(ctx context.Context, in *GetWrappedKeyri
 	return out, nil
 }
 
+func (c *loginClient) SetRecoveryCode(ctx context.Context, in *SetRecoveryCodeRequest, opts ...grpc.CallOption) (*SetRecoveryCodeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetRecoveryCodeResponse)
+	err := c.cc.Invoke(ctx, Login_SetRecoveryCode_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loginClient) RecoverWithCode(ctx context.Context, in *RecoverWithCodeRequest, opts ...grpc.CallOption) (*AuthenticateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AuthenticateResponse)
+	err := c.cc.Invoke(ctx, Login_RecoverWithCode_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LoginServer is the server API for Login service.
 // All implementations must embed UnimplementedLoginServer
 // for forward compatibility.
@@ -241,6 +268,11 @@ type LoginServer interface {
 	RemoveMethod(context.Context, *RemoveMethodRequest) (*RemoveMethodResponse, error)
 	PutWrappedKeyring(context.Context, *PutWrappedKeyringRequest) (*PutWrappedKeyringResponse, error)
 	GetWrappedKeyring(context.Context, *GetWrappedKeyringRequest) (*GetWrappedKeyringResponse, error)
+	// Recovery code. Set (create or replace) is account-key-signed with a fresh nonce; it is removed
+	// with RemoveMethod. Recover needs only the code's lookup id and returns the account's ciphertext
+	// (OK) or INVALID for anything else, so a wrong code and an unknown one are indistinguishable.
+	SetRecoveryCode(context.Context, *SetRecoveryCodeRequest) (*SetRecoveryCodeResponse, error)
+	RecoverWithCode(context.Context, *RecoverWithCodeRequest) (*AuthenticateResponse, error)
 	mustEmbedUnimplementedLoginServer()
 }
 
@@ -292,6 +324,12 @@ func (UnimplementedLoginServer) PutWrappedKeyring(context.Context, *PutWrappedKe
 }
 func (UnimplementedLoginServer) GetWrappedKeyring(context.Context, *GetWrappedKeyringRequest) (*GetWrappedKeyringResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetWrappedKeyring not implemented")
+}
+func (UnimplementedLoginServer) SetRecoveryCode(context.Context, *SetRecoveryCodeRequest) (*SetRecoveryCodeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetRecoveryCode not implemented")
+}
+func (UnimplementedLoginServer) RecoverWithCode(context.Context, *RecoverWithCodeRequest) (*AuthenticateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecoverWithCode not implemented")
 }
 func (UnimplementedLoginServer) mustEmbedUnimplementedLoginServer() {}
 func (UnimplementedLoginServer) testEmbeddedByValue()               {}
@@ -566,6 +604,42 @@ func _Login_GetWrappedKeyring_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Login_SetRecoveryCode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetRecoveryCodeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoginServer).SetRecoveryCode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Login_SetRecoveryCode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoginServer).SetRecoveryCode(ctx, req.(*SetRecoveryCodeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Login_RecoverWithCode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecoverWithCodeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoginServer).RecoverWithCode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Login_RecoverWithCode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoginServer).RecoverWithCode(ctx, req.(*RecoverWithCodeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Login_ServiceDesc is the grpc.ServiceDesc for Login service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -628,6 +702,14 @@ var Login_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetWrappedKeyring",
 			Handler:    _Login_GetWrappedKeyring_Handler,
+		},
+		{
+			MethodName: "SetRecoveryCode",
+			Handler:    _Login_SetRecoveryCode_Handler,
+		},
+		{
+			MethodName: "RecoverWithCode",
+			Handler:    _Login_RecoverWithCode_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

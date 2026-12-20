@@ -14,6 +14,7 @@ import com.latenighthack.social.login.v2.MethodKind
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Authentication
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Enrollment
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.KeyringResult
+import com.latenighthack.social.login.v2.domain.LoginV2Manager.RecoveryCodeResult
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.State
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -166,6 +167,51 @@ class LoginV2GoLargeTest {
         val routes = first.listMethods()
         assertEquals(1, routes.platformSecretWrappers)
         assertEquals(1, routes.passkeyPrfWrappers)
+    }
+
+    /**
+     * Recovery with the code alone: a phone account creates a code; a brand-new device with nothing
+     * cached (no synced secret, no passkey) recovers the same account and keyring with it and binds a
+     * passkey with the recovered account key. The code keeps working until it is regenerated, and
+     * stops then.
+     */
+    @Test
+    fun recoveryCodeAloneRestoresAndBindsAPasskey() = goTest {
+        val first = manager(SoftwarePlatform(authenticator, synced))
+        val created = assertIs<Authentication.NeedsBinding>(phone(first, "+16502530002"))
+        val key = Secp256r1KeyPair.generate()
+        assertIs<Enrollment.Enrolled>(first.createAccount(created.ticket, key.privateKey.encode()))
+        val keyring = assertIs<State.Unlocked>(first.state.value).keyring
+        val code = assertIs<RecoveryCodeResult.Created>(first.createRecoveryCode()).code
+
+        // A brand-new device: its own empty authenticator and secret storage, nothing local.
+        val fresh = SoftwareAuthenticator()
+        val second = manager(SoftwarePlatform(fresh))
+        val unlocked = assertIs<Authentication.Unlocked>(second.recoverWithCode(code))
+        assertContentEquals(key.publicKey.encode(), unlocked.accountId)
+        assertEquals(MethodKind.METHOD_KIND_RECOVERY_CODE, unlocked.method.kind)
+        second.adopt(unlocked)
+        assertEquals(keyring, assertIs<State.Unlocked>(second.state.value).keyring, "the keyring decrypts")
+
+        // Bind a passkey through the ordinary Bind flow, signed by the recovered account key.
+        val passkey = assertIs<Authentication.NeedsBinding>(second.registerPasskey("Recovered device"))
+        assertEquals(true, assertIs<Enrollment.Enrolled>(second.bind(passkey.ticket)).passkeyUnlock)
+        val methods = second.listMethods()
+        assertEquals(setOf(MethodKind.METHOD_KIND_PHONE, MethodKind.METHOD_KIND_RECOVERY_CODE, MethodKind.METHOD_KIND_PASSKEY), methods.methods.map { it.kind }.toSet())
+        assertEquals(1, methods.recoveryCodeWrappers)
+        val viaPasskey = manager(SoftwarePlatform(fresh))
+        assertContentEquals(key.publicKey.encode(), assertIs<Authentication.Unlocked>(viaPasskey.assertPasskey()).accountId)
+
+        // The old code still works until it is regenerated...
+        assertIs<Authentication.Unlocked>(manager(SoftwarePlatform(SoftwareAuthenticator())).recoverWithCode(code))
+        val next = assertIs<RecoveryCodeResult.Created>(second.createRecoveryCode()).code
+        // ...and stops then, while the new one works.
+        val stale = assertIs<Authentication.Failed>(manager(SoftwarePlatform(SoftwareAuthenticator())).recoverWithCode(code))
+        assertEquals(LoginResult.LOGIN_RESULT_INVALID, stale.result)
+        val again = manager(SoftwarePlatform(SoftwareAuthenticator()))
+        again.adopt(assertIs<Authentication.Unlocked>(again.recoverWithCode(next)))
+        assertEquals(keyring, assertIs<State.Unlocked>(again.state.value).keyring)
+        assertEquals(1, second.listMethods().recoveryCodeWrappers)
     }
 
     private companion object {

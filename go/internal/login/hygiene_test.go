@@ -83,6 +83,12 @@ func runEverything(t *testing.T, h *harness) (secrets [][]byte) {
 	expect(t, "put", h.put(a, &loginv2.PutWrappedKeyringOperation{ExpectedRevision: 1, Keyring: k2}).Result, rOK)
 	expect(t, "get", h.get(a).Result, rOK)
 	keep(k2.Ciphertext)
+	rc := newRecoveryCode(t)
+	rcOp := a.recoveryOp(t, rc)
+	expect(t, "set recovery code", h.setRecoveryOp(a, rcOp).Result, rOK)
+	expect(t, "recover", h.recover(rc.lookupID).Result, rOK)
+	expect(t, "wrong recovery code", h.recover(newRecoveryCode(t).lookupID).Result, rInvalid)
+	keep(rc.secret, rc.lookupID, rcOp.Wrapper.Ciphertext)
 	// Number reassignment logs an event.
 	h.advance(phoneCooldown)
 	expect(t, "start", h.startPhone(number, ""), rOK)
@@ -172,11 +178,19 @@ func TestLogRedaction(t *testing.T) {
 	}
 }
 
-// No table stores a provider subject or phone number in plaintext.
+// No table stores a provider subject, phone number, recovery lookup id or other short secret in
+// plaintext.
 func TestIdentifiersNotStoredInPlaintext(t *testing.T) {
 	h := newHarness(t)
-	runEverything(t, h)
+	secrets := runEverything(t, h)
 	needles := [][]byte{[]byte("apple-subject-secret"), []byte("+14155550142"), []byte("4155550142")}
+	// The short secrets (codes, keys, tickets, nonces, PRF output, the recovery secret and lookup
+	// id) are never stored either; the long ones include the ciphertext that is.
+	for _, s := range secrets {
+		if len(s) <= 43 {
+			needles = append(needles, s)
+		}
+	}
 	db := h.ext.svc.deps.DB.Raw()
 	for _, tbl := range append([]string{"login_accounts", "login_methods", "login_wrappers"}, ephemeralTables...) {
 		rows, err := db.Query(`SELECT * FROM ` + tbl)

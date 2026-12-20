@@ -77,3 +77,11 @@ func (s *service) PutWrappedKeyring(ctx context.Context, req *loginv2.PutWrapped
 func (s *service) GetWrappedKeyring(ctx context.Context, req *loginv2.GetWrappedKeyringRequest) (*loginv2.GetWrappedKeyringResponse, error) {
 	return rpc(s, ctx, "getWrappedKeyring", req, s.getWrappedKeyring)
 }
+
+func (s *service) SetRecoveryCode(ctx context.Context, req *loginv2.SetRecoveryCodeRequest) (*loginv2.SetRecoveryCodeResponse, error) {
+	return rpc(s, ctx, "setRecoveryCode", req, s.setRecoveryCode)
+}
+
+func (s *service) RecoverWithCode(ctx context.Context, req *loginv2.RecoverWithCodeRequest) (*loginv2.AuthenticateResponse, error) {
+	return rpc(s, ctx, "recoverWithCode", req, s.recoverWithCode)
+}

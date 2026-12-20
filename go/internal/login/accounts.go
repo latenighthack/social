@@ -146,9 +146,7 @@ func (s *service) createAccount(ctx context.Context, req *loginv2.CreateAccountR
 			return nil
 		}
 		k := op.GetKeyring()
-		prfOK := func(id []byte) bool {
-			return t.kind == loginv2.MethodKind_METHOD_KIND_PASSKEY && bytes.Equal(id, t.methodID)
-		}
+		prfOK := pendingPRF(t)
 		if !validKeyring(k) || k.GetRevision() != 1 || k.GetRootGeneration() != 1 ||
 			len(op.GetWrappers()) > maxWrappers || !validWrappers(op.GetWrappers(), 1, prfOK) {
 			resp = &loginv2.CreateAccountResponse{Result: loginv2.LoginResult_LOGIN_RESULT_INVALID}
@@ -242,9 +240,7 @@ func (s *service) bind(ctx context.Context, req *loginv2.BindRequest) (*loginv2.
 			if op.GetExpectedRevision() != acct.keyring.GetRevision() {
 				return result(loginv2.LoginResult_LOGIN_RESULT_REVISION_CONFLICT)
 			}
-			prfOK := func(id []byte) bool {
-				return t.kind == loginv2.MethodKind_METHOD_KIND_PASSKEY && bytes.Equal(id, t.methodID)
-			}
+			prfOK := pendingPRF(t)
 			if len(ws) > maxWrappers || !validWrappers(ws, acct.keyring.GetRootGeneration(), prfOK) {
 				return result(loginv2.LoginResult_LOGIN_RESULT_INVALID)
 			}
@@ -282,6 +278,13 @@ func (s *service) bind(ctx context.Context, req *loginv2.BindRequest) (*loginv2.
 		return s.consume(ctx, tx, t, account, resp.Result, info)
 	})
 	return resp, err
+}
+
+// pendingPRF allows, in CreateAccount and Bind, only a PRF wrapper for the ticket's pending passkey.
+func pendingPRF(t *ticketRow) func(loginv2.UnlockKind, []byte) bool {
+	return func(kind loginv2.UnlockKind, id []byte) bool {
+		return kind == loginv2.UnlockKind_UNLOCK_KIND_PASSKEY_PRF && t.kind == loginv2.MethodKind_METHOD_KIND_PASSKEY && bytes.Equal(id, t.methodID)
+	}
 }
 
 // wrapperCountAfter is the account's wrapper count once ws are upserted.
@@ -352,6 +355,8 @@ func (s *service) listMethods(ctx context.Context, req *loginv2.ListMethodsReque
 			case loginv2.UnlockKind_UNLOCK_KIND_PASSKEY_PRF:
 				resp.PasskeyPrfWrappers++
 				unlock[string(w.GetUnlockId())] = true
+			case loginv2.UnlockKind_UNLOCK_KIND_RECOVERY_CODE:
+				resp.RecoveryCodeWrappers++
 			}
 		}
 		ms, err := s.methodsOf(ctx, tx, acct.id)
@@ -390,7 +395,7 @@ func (s *service) removeMethod(ctx context.Context, req *loginv2.RemoveMethodReq
 		if n <= 1 {
 			return rollback{loginv2.LoginResult_LOGIN_RESULT_LAST_METHOD}
 		}
-		if m.kind == loginv2.MethodKind_METHOD_KIND_PASSKEY {
+		if ownsWrapper(m.kind) {
 			gen := acct.keyring.GetRootGeneration()
 			own, err := s.countInt(ctx, tx, `SELECT COUNT(*) FROM login_wrappers WHERE account_id = ? AND unlock_id = ? AND root_generation = ?`, acct.id, m.id, gen)
 			if err != nil {
@@ -444,13 +449,20 @@ func (s *service) putWrappedKeyring(ctx context.Context, req *loginv2.PutWrapped
 		if err != nil {
 			return err
 		}
-		passkeys := map[string]bool{}
+		owners := map[string]loginv2.MethodKind{}
 		for _, m := range ms {
-			if m.kind == loginv2.MethodKind_METHOD_KIND_PASSKEY {
-				passkeys[string(m.id)] = true
-			}
+			owners[string(m.id)] = m.kind
 		}
-		if !validWrappers(puts, gen, func(id []byte) bool { return passkeys[string(id)] }) {
+		owned := func(kind loginv2.UnlockKind, id []byte) bool {
+			switch owners[string(id)] {
+			case loginv2.MethodKind_METHOD_KIND_PASSKEY:
+				return kind == loginv2.UnlockKind_UNLOCK_KIND_PASSKEY_PRF
+			case loginv2.MethodKind_METHOD_KIND_RECOVERY_CODE:
+				return kind == loginv2.UnlockKind_UNLOCK_KIND_RECOVERY_CODE
+			}
+			return false
+		}
+		if !validWrappers(puts, gen, owned) {
 			return rollback{loginv2.LoginResult_LOGIN_RESULT_INVALID}
 		}
 		if !rotation {

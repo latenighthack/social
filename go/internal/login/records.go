@@ -191,9 +191,16 @@ func (s *service) methodInfo(ctx context.Context, tx host.Tx, m *methodRow, gen 
 
 // ---- wrappers ----------------------------------------------------------------------------------
 
+// ownsWrapper reports whether a method of kind has its own wrapper (unlock_id = method_id), which
+// is deleted with the method.
+func ownsWrapper(kind loginv2.MethodKind) bool {
+	return kind == loginv2.MethodKind_METHOD_KIND_PASSKEY || kind == loginv2.MethodKind_METHOD_KIND_RECOVERY_CODE
+}
+
 // validWrappers applies the §5.10 per-wrapper rules (except the kind-change rule, which needs the
-// stored rows). prfAllowed reports whether a PASSKEY_PRF wrapper may use an unlock id.
-func validWrappers(ws []*loginv2.RootWrapper, gen int32, prfAllowed func([]byte) bool) bool {
+// stored rows). owned reports whether a method-owned wrapper (PASSKEY_PRF or RECOVERY_CODE) may use
+// an unlock id: it must name a method of the matching kind.
+func validWrappers(ws []*loginv2.RootWrapper, gen int32, owned func(loginv2.UnlockKind, []byte) bool) bool {
 	seen := map[string]bool{}
 	for _, w := range ws {
 		if w == nil || len(w.GetUnlockId()) != 16 || seen[string(w.GetUnlockId())] {
@@ -208,8 +215,8 @@ func validWrappers(ws []*loginv2.RootWrapper, gen int32, prfAllowed func([]byte)
 			if len(w.GetKekHint()) > maxKekHint {
 				return false
 			}
-		case loginv2.UnlockKind_UNLOCK_KIND_PASSKEY_PRF:
-			if len(w.GetKekHint()) != 0 || prfAllowed == nil || !prfAllowed(w.GetUnlockId()) {
+		case loginv2.UnlockKind_UNLOCK_KIND_PASSKEY_PRF, loginv2.UnlockKind_UNLOCK_KIND_RECOVERY_CODE:
+			if len(w.GetKekHint()) != 0 || owned == nil || !owned(w.GetKind(), w.GetUnlockId()) {
 				return false
 			}
 		default:

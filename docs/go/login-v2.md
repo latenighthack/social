@@ -1,7 +1,7 @@
 # login.v2: non-custodial login
 
-Status: contract for the Go login core plus Apple, Google and phone; the Go passkey service; and the
-KMP v2 client. Wire form: `login/core/api/proto/login/v2/login_service.proto` (RPCs) and
+Status: contract for the Go login core plus Apple, Google and phone; the Go passkey service; the
+user-held recovery code (§5.12); and the KMP v2 client. Wire form: `login/core/api/proto/login/v2/login_service.proto` (RPCs) and
 `login/v2/storage.proto` (server records). Go package `github.com/latenighthack/social/go/gen/login/v2`
 (`loginv2`). Kotlin package `com.latenighthack.social.login.v2`.
 
@@ -16,8 +16,9 @@ under [Open questions](#open-questions). Do not decide those cases silently in c
 
 1. **Login returns ciphertext only.** A proven method yields the account id, the account's one
    encrypted keyring and its root wrappers. The server never receives or stores an account private
-   key, the client root, a key-encryption key (KEK), a platform secret or a WebAuthn PRF output, and
-   nothing that could be used to derive one.
+   key, the client root, a key-encryption key (KEK), a platform secret, a WebAuthn PRF output or a
+   recovery code, and nothing that could be used to derive one. (A recovery code's lookup id is an
+   HKDF output under a different label from its KEK's, so it derives nothing; §2.5.)
 2. **One root, one keyring per account.** The client generates a random root and a keyring that the
    root encrypts. CreateAccount stores the keyring exactly once. After that it changes only by
    compare-and-swap. No RPC can create a second keyring. Adding a method adds a *wrapper* of the
@@ -28,7 +29,8 @@ under [Open questions](#open-questions). Do not decide those cases silently in c
 4. **Fresh authorization to bind.** A method joins an existing account only through a bind ticket
    from a proof made in the last 10 minutes *and* an account-key signature over a transcript that
    includes that ticket. A new account's first method needs the ticket plus proof that the client
-   holds the new account key.
+   holds the new account key. The recovery code is the one exception: nothing outside the client
+   proves it, so the account key alone, over a fresh single-use nonce, sets or replaces it (§5.12).
 5. **The account key authorizes management.** Listing, removing, keyring writes and keyring reads
    outside a fresh login all need an account-key signature over a single-use server nonce.
 6. **No unrecoverable removal.** Removing the account's last method is refused (`LAST_METHOD`).
@@ -38,9 +40,12 @@ under [Open questions](#open-questions). Do not decide those cases silently in c
    mail or to use Lockers.
 8. **Identifiers are never secrets or locators.** Phone numbers, provider subjects, OTPs, OAuth
    tokens and account ids are never key-derivation inputs, mail locators or contact-discovery keys.
+   A recovery code is not an identifier: it is a client-generated 128-bit secret the user holds,
+   and the server sees only its lookup id (§2.5).
 9. **Never logged.** This covers id tokens, OTP codes, full phone numbers, bind tickets, nonces,
    ceremony ids, WebAuthn request and response JSON, `SignedContent` authorizations, keyring and
-   wrapper ciphertext, identifier keys and subject HMACs, and any PRF output. The ban applies to
+   wrapper ciphertext, identifier keys and subject HMACs, any PRF output, and recovery codes and
+   their lookup ids. The ban applies to
    logs, metrics labels, traces and client telemetry.
 
 ## 2. Key hierarchy (client side)
@@ -51,6 +56,8 @@ root (32 random bytes, root_generation g)
   └─ keyring key = HKDF(root)                    encrypts Keyring { account_private_key, secrets[] }
 platform secret (32 random bytes, OS key storage) ─► KEK_platform ─► RootWrapper(kind=PLATFORM_SECRET)
 passkey PRF output (authenticator, per credential) ─► KEK_passkey  ─► RootWrapper(kind=PASSKEY_PRF)
+recovery code (16 random bytes, held by the user) ─┬► KEK_recovery ─► RootWrapper(kind=RECOVERY_CODE)
+                                                    └► lookup_id (sent to the server, stored as HMAC)
 ```
 
 Login methods and unlock routes are separate concepts:
@@ -64,6 +71,9 @@ Login methods and unlock routes are separate concepts:
 - A passkey is both: a login method, and (when PRF works) an unlock route tied to that credential.
   A PRF wrapper's `unlock_id` equals the passkey method's `method_id`, so each credential has at
   most one wrapper and the wrapper is deleted with the method.
+- A recovery code is both as well: its lookup id is a login method (`METHOD_KIND_RECOVERY_CODE`)
+  that needs no other login, and its secret is the KEK input of a `RECOVERY_CODE` wrapper whose
+  `unlock_id` equals that method's `method_id`. An account has at most one (§5.12).
 
 ### 2.1 Encoding primitives
 
@@ -105,6 +115,10 @@ PASSKEY_PRF:   (unlock_id = method_id; prf_output = WebAuthn prf.results.first e
   KEK = HKDF(ikm = prf_output, salt = "",
              info = PAE("social/login/v2/kek/passkey-prf", account_id, credential_id, unlock_id, i64(root_generation)))
 
+RECOVERY_CODE:   (unlock_id = method_id of the account's recovery-code method; secret: §2.5)
+  KEK = HKDF(ikm = secret, salt = "",
+             info = PAE("social/login/v2/kek/recovery-code", account_id, unlock_id, i64(root_generation)))
+
 ciphertext = SEAL(KEK, aad, root)         // exactly 12 + 32 + 16 = 60 bytes
 ```
 
@@ -129,10 +143,32 @@ its unlock until a later targeted assertion re-adds a wrapper. Rotating the root
 secrets that were already copied. Secrets that need forward protection are rotated inside the
 keyring as new `KeyringSecret` generations.
 
+### 2.5 Recovery code (format_version 1)
+
+```
+secret    = 16 CSPRNG bytes (128 bits), generated on the client
+checksum  = SHA-256(PAE("social/login/v2/recovery-code/checksum", secret)), top 10 bits
+code      = base32(secret) ‖ base32(checksum)          // 26 + 2 = 28 Crockford symbols
+display   = seven groups of four joined by "-"           // e.g. 000G-40R4-0M30-E209-185G-R38E-1W22
+lookup_id = HKDF(ikm = secret, salt = "", info = PAE("social/login/v2/recovery-code/lookup-id"))   // 32 bytes
+KEK       = §2.3 RECOVERY_CODE (a different `info`, so lookup_id reveals nothing about it)
+```
+
+`base32` is Crockford's alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit first.
+The secret's 128 bits fill 26 symbols with two zero padding bits; the 10-bit checksum fills the last
+two. Parsing ignores case, hyphens and whitespace, reads `O` as `0` and `I`/`L` as `1`, and rejects
+any other symbol, a length other than 28 symbols, non-zero padding bits or a wrong checksum *locally*,
+before any request (all but 1 in 1024 typos). Vector: the secret `00 01 … 0f` is the display code
+above and has lookup id `495215b45f0532cd87f61db1f6c179337e8b9e37ea38e7522bb30e8d731d66c7`.
+
+The secret has 128 bits of entropy, so no slow KDF is needed: guessing a lookup id or a KEK is a
+2¹²⁸ search whatever the server's rate limits. The code is shown to the user once, at creation, and
+never written to device storage, logs or telemetry. Only `lookup_id` leaves the device.
+
 ## 3. Account-key authorization (signed-content label 7)
 
-Every `CreateAccount`, `Bind`, `ListMethods`, `RemoveMethod`, `PutWrappedKeyring` and
-`GetWrappedKeyring` request carries `authorization: SignedContent` with:
+Every `CreateAccount`, `Bind`, `ListMethods`, `RemoveMethod`, `PutWrappedKeyring`,
+`GetWrappedKeyring` and `SetRecoveryCode` request carries `authorization: SignedContent` with:
 
 - `content` = the serialized `AccountAuthorization`, including exactly the bytes that were signed;
 - one `Signature` whose `signer_key_hash` is `SHA-256(account_id)[0:16]` (a hint only), and whose
@@ -199,6 +235,8 @@ Nothing in the payload has any effect until step 5 passes.
 | `RemoveMethod(auth)` | account signature + nonce | OK, NOT_FOUND, LAST_METHOD, LAST_UNLOCK_ROUTE, (auth codes) |
 | `PutWrappedKeyring(auth)` | account signature + nonce | OK, REVISION_CONFLICT, LAST_UNLOCK_ROUTE, LIMIT_EXCEEDED, INVALID, (auth codes) |
 | `GetWrappedKeyring(auth)` | account signature + nonce | OK, (auth codes) |
+| `SetRecoveryCode(auth)` | account signature + nonce | OK, INVALID, REVISION_CONFLICT, LIMIT_EXCEEDED, (auth codes) |
+| `RecoverWithCode(lookup_id)` | the code's lookup id | OK, INVALID |
 
 `PROVIDER_UNAVAILABLE` means either that the method is not configured on this deployment, or that a
 required upstream (JWKS fetch, SMS gateway) failed transiently. The client may retry the second
@@ -242,7 +280,7 @@ identifier key that is no longer current returns `EXPIRED` from CreateAccount an
 client proves the method again.
 
 Labels: phone is `"•••• " + last two digits`; Apple is `"Apple"`; Google is `"Google"`; a passkey
-uses the registration display name.
+uses the registration display name; a recovery code is `"Recovery code"`.
 
 ### 5.3 Apple and Google (`AuthenticateSocial`)
 
@@ -438,7 +476,8 @@ again. Signature failures (§3.1) never touch the ticket.
 ### 5.8 ListMethods, GetWrappedKeyring
 
 `ListMethods`: run §3.1, then return every method (without subjects), the keyring revision, and
-the number of current-generation wrappers by kind. `PasskeyInfo.has_unlock` is true when a
+the number of current-generation wrappers by kind (`platform_secret_wrappers`,
+`passkey_prf_wrappers`, `recovery_code_wrappers`). `PasskeyInfo.has_unlock` is true when a
 current-generation wrapper with `unlock_id = method_id` exists.
 
 `GetWrappedKeyring`: run §3.1, then return the same `WrappedKeyring` as §5.2.
@@ -449,9 +488,9 @@ Run §3.1. Then, in one txn with the account locked:
 
 1. The method must exist and belong to the account. Otherwise `NOT_FOUND`.
 2. If it is the account's only method, return `LAST_METHOD`.
-3. If it is a passkey whose PRF wrapper is the account's only current-generation wrapper, return
-   `LAST_UNLOCK_ROUTE`.
-4. Delete the method and, for a passkey, its wrapper.
+3. If it is a passkey or recovery code whose own wrapper (`unlock_id = method_id`) is the account's
+   only current-generation wrapper, return `LAST_UNLOCK_ROUTE`.
+4. Delete the method and, for a passkey or recovery code, its wrapper.
 
 Removing a social or phone method never deletes a platform-secret wrapper, because those wrappers
 belong to the device ecosystem and not to the login. The server cannot know whether the remaining
@@ -476,12 +515,16 @@ Run §3.1. Then, in one txn with the account locked:
 Each wrapper (here, in CreateAccount and in Bind) must satisfy all of the following, or the request
 returns `INVALID`:
 
-- `unlock_id` is 16 bytes and `kind` is PLATFORM_SECRET or PASSKEY_PRF;
+- `unlock_id` is 16 bytes and `kind` is PLATFORM_SECRET, PASSKEY_PRF or RECOVERY_CODE;
 - `root_generation` is the keyring's (new) generation and `format_version = 1`;
 - `ciphertext` is exactly 60 bytes;
-- for PLATFORM_SECRET, `kek_hint` is 0 to 32 bytes; for PASSKEY_PRF it is empty;
+- for PLATFORM_SECRET, `kek_hint` is 0 to 32 bytes; for PASSKEY_PRF and RECOVERY_CODE it is empty;
 - a PASSKEY_PRF `unlock_id` equals the `method_id` of one of this account's passkey methods (or the
   pending one in CreateAccount and Bind);
+- a RECOVERY_CODE `unlock_id` equals the `method_id` of the account's recovery-code method. So
+  CreateAccount and Bind never accept one, and PutWrappedKeyring accepts one only to re-wrap the
+  existing code (for example after a rotation, while the client still has the code at hand);
+  SetRecoveryCode is the only way to create one (§5.12);
 - an upsert may not change an existing wrapper's `kind`.
 
 The account may hold at most 32 wrappers. Otherwise `LIMIT_EXCEEDED`.
@@ -490,17 +533,65 @@ The account may hold at most 32 wrappers. Otherwise `LIMIT_EXCEEDED`.
 
 The server keeps a global request budget (configurable, default 240/min) shared by replicas through
 `RateLimitRecord`. Signed RPCs are limited to 60/min per account. Phone sends are limited as in
-§5.4. Anonymous passkey Begin calls are limited by the global budget. Rate-limit buckets use a hash
+§5.4. Anonymous passkey Begin calls are limited by the global budget. `RecoverWithCode` is limited
+by the global budget and to 5 per lookup id per minute (§5.12). Rate-limit buckets use a hash
 of the number, never the raw number. Oversized fields return `INVALID` before any work. The limits
 are 16 KiB for id tokens, 64 KiB for WebAuthn JSON, 256 KiB for authorizations and 64 KiB for the
 keyring.
+
+### 5.12 Recovery code (SetRecoveryCode, RecoverWithCode)
+
+The user must be able to recover with only the code, having lost every other method and device.
+The code therefore locates the account (by its lookup id) and unlocks it (by its KEK), and the two
+are separate HKDF outputs, so nothing the server stores or sees unwraps the root (§2.5).
+
+```
+unlocked device: secret ─► code (shown once) ; lookup_id ; KEK ─► RootWrapper(RECOVERY_CODE, unlock_id = random 16)
+   ─► SetRecoveryCode(sign{set_recovery_code{lookup_id, wrapper, expected_revision}, challenge}) ─► OK(method)
+new device: code ─► secret ─► lookup_id ─► RecoverWithCode(lookup_id) ─► OK(keyring) | INVALID
+   ─► unwrap locally with KEK ─► account key ─► Bind(new method) / PutWrappedKeyring(platform secret)
+```
+
+**SetRecoveryCode** creates the account's code or replaces it. It needs an unlocked account (only
+the account key can sign it) and fresh authorization (a single-use `ACCOUNT_PROOF` nonce). Run
+§3.1, then in one txn with the account locked:
+
+1. `lookup_id` is 32 bytes and `wrapper` is a valid RECOVERY_CODE wrapper of the current root
+   generation (§5.10, where its own `unlock_id` is the method id it names). Otherwise `INVALID`.
+2. `expected_revision` equals the stored revision. Otherwise `REVISION_CONFLICT`.
+3. Delete the account's existing recovery-code method and its wrapper. Replacing is atomic: the old
+   code stops working in the transaction in which the new one starts.
+4. The wrapper upsert may not change an existing wrapper's kind (`INVALID`); the account then holds
+   fewer than 20 methods and at most 32 wrappers (`LIMIT_EXCEEDED`).
+5. Insert `MethodRecord{method_id = wrapper.unlock_id, kind = RECOVERY_CODE, subject = §6.1
+   HMAC of lookup_id, label "Recovery code"}` and the wrapper. Any unique violation (the method id
+   is taken, or another account holds this lookup id) returns `INVALID`, and the client generates a
+   new code. Return `OK` with the method.
+
+**RecoverWithCode** needs nothing else. `lookup_id` must be 32 bytes. In one txn: charge the global
+budget, then the lookup id's bucket (`"recovery:" ‖` its §6.1 HMAC, 5 per minute), *before* the
+lookup and whether or not the id is bound. Then find the method as for any subject (§6.1,
+including re-keying) and answer as a bound login (§5.2): `OK` with the method and the
+`WrappedKeyring`, and never a bind ticket. Every other outcome is a bare `INVALID`: a malformed,
+unknown, replaced or removed code is indistinguishable, and `RATE_LIMITED` is charged alike for
+bound and unbound ids.
+
+**Removal** is `RemoveMethod` on the recovery-code method (§5.9): the wrapper goes with it, and the
+last-method and last-unlock-route rules apply. **Root rotation** (§2.4) deletes the recovery wrapper
+like every other old-generation wrapper. The client does not keep the code, so the method stays a
+login method without an unlock (`recovery_code_wrappers = 0`) until the code is regenerated.
+
+Locks: SetRecoveryCode takes only its own account row and then the method rows; RecoverWithCode
+takes the rate-limit rows and then the method row (`FOR UPDATE`) and never an account row. A
+recovery racing a replacement therefore either precedes it (and returns the old wrapper) or follows
+it (and finds no method): `INVALID`.
 
 ## 6. What the server stores
 
 | Record | Key / uniqueness (DB-enforced) | Contents | Secret? |
 |---|---|---|---|
 | `AccountRecord` | PK `account_id` | one `KeyringEnvelope` | ciphertext only |
-| `MethodRecord` | PK `method_id`; **UNIQUE (`kind`, `subject`)**; index `account_id` | subject HMAC + key version, label, passkey public data | HMAC only (§6.1) |
+| `MethodRecord` | PK `method_id`; **UNIQUE (`kind`, `subject`)**; index `account_id`; **UNIQUE (`account_id`) WHERE kind = RECOVERY_CODE** | subject HMAC + key version, label, passkey public data | HMAC only (§6.1) |
 | `WrapperRecord` | **PK (`account_id`, `unlock_id`)** | `RootWrapper` | ciphertext only |
 | `NonceRecord` | PK `SHA-256(nonce)` | purpose, expiry | hash only |
 | `PhoneChallengeRecord` | PK phone HMAC (§6.1) | HMAC(code), attempts, send counters | hash only |
@@ -512,6 +603,8 @@ keyring.
 phone number or provider subject in plaintext.
 
 Per-dialect migrations (SQLite and PostgreSQL) MUST declare the unique constraints shown in bold.
+Migration 1 creates the tables; migration 2 (`login_v2_recovery_code`) adds the partial unique
+index `login_methods_one_recovery_code`, so "one recovery code per account" is a database rule.
 Every write that changes an account's methods, wrappers or keyring MUST lock the account row first.
 Doing so serializes concurrent links, removals and keyring writes for that account. On PostgreSQL
 (READ COMMITTED) locks are `SELECT … FOR UPDATE`.
@@ -532,7 +625,8 @@ one-shot wake scheduled for the earliest deadline plus a one-minute grace; there
 subject = HMAC-SHA256(identifier_key, PAE("social/login/v2/subject", i64(kind), identifier))
 ```
 
-`identifier` is the E.164 number, the provider `sub`, or the passkey credential id. `identifier_key`
+`identifier` is the E.164 number, the provider `sub`, the passkey credential id, or the recovery
+code's lookup id. `identifier_key`
 is a 32-byte server secret from configuration (`LOGIN_IDENTIFIER_KEY`), with an integer version
 stored beside every subject. Development mode may default it; production startup fails without it.
 
@@ -580,6 +674,11 @@ are short-lived and are not re-keyed; a challenge started under the old key is s
     appear only for enrollment and recovery.
 12. Send the number as entered plus `default_region`. Never use the phone number or any provider
     subject as a contact, mail or locker identifier.
+13. **Recovery code.** Generate it on device (§2.5), show it once and never store it, log it or put
+    it in telemetry; send only its lookup id. Creating one needs an unlocked account; regenerating
+    replaces the old one. Parse a typed code locally and refuse a malformed one without a request.
+    After recovery, adopt the account and bind new methods with the recovered account key (Bind).
+    After a root rotation the code no longer unlocks; offer to regenerate it.
 
 ## 8. Threat notes
 
@@ -626,6 +725,14 @@ are short-lived and are not re-keyed; a challenge started under the old key is s
   Recovery from it is a new account.
 - **Enumeration.** `StartPhoneCode` answers the same for bound and unbound numbers.
   `Authenticate*` reveals binding status only to whoever just proved the method.
+- **Recovery code.** Whoever holds the code holds the account: it unwraps the root and with it the
+  account key. It must be kept like a password; regenerating it revokes a leaked copy. The server
+  sees the lookup id only in `RecoverWithCode` and stores only its HMAC; neither derives the KEK.
+  A malicious server that records lookup ids learns nothing it can unwrap. Guessing is a 2¹²⁸
+  search, so rate limits protect availability rather than secrecy. The bound path does more work
+  than the unbound one, which a timing attacker could measure, but only for a lookup id it already
+  holds. Setting a code needs the account key, so an OTP-only or social-only attacker cannot add
+  one.
 - **Logging.** See invariant 9. go-webauthn errors may include parsed client data, so log only the
   error *type*.
 
@@ -644,6 +751,12 @@ flip; revocation followed by assertion.
 
 Phone-specific tests: normalization equivalence (national and `+` forms give the same subject),
 cooldown, the 24 h cap, exhaustion, and a code replaced by a new start.
+
+Recovery-code tests: recovery with the code alone on a new device and a Bind with the recovered key;
+a wrong, malformed or replaced code (one bare `INVALID`); regeneration invalidating the old code;
+removal and `LAST_METHOD` / `LAST_UNLOCK_ROUTE`; rate limits for bound and unbound ids alike; the
+one-per-account index; rotation dropping the wrapper; identifier-key re-keying; concurrent
+recoveries, concurrent sets, and a set racing recoveries or a removal.
 
 Keyring tests: CAS conflict and merge; rotation dropping old wrappers; `LAST_UNLOCK_ROUTE` on put
 and on remove; rollback rejection on the client.
@@ -667,9 +780,18 @@ and the victim keeps its keyring and other methods.
    republishing an existing version) or provided in the client module. 0.0.9 has not been checked.
 4. **Subjects at rest.** *Decided:* subjects are stored as a versioned HMAC (§6.1), never in
    plaintext. The cost is a deployment secret whose loss orphans every binding.
-5. **Trusted-device transfer and independent recovery** (for example a recovery code wrapper) are
-   referenced by the handoff and are not part of this proto. A recovery-code route would be a new
-   `UnlockKind`. The server rules in §5.10 already handle it generically.
+5. **Independent recovery.** *Decided (owner, 2026-12-20):* a user-held recovery code, as a new
+   method kind and unlock kind (§2.5, §5.12), non-custodial. Trusted-device transfer is still not
+   part of this proto.
 6. **Wrapper removal by a compromised account key** (anything above the last wrapper) cannot be
    prevented server-side. Defending against it needs out-of-band notification to the other
    devices.
+7. **Recovery rate limit by caller.** The server has no caller identity (no client IP or device
+   key reaches the login extension, and phone OTP limits only per number and globally), so
+   `RecoverWithCode` is limited per lookup id and by the global budget. A per-caller limit would
+   need the host to pass a trusted client address. With 128-bit codes this affects availability,
+   not secrecy.
+8. **Recovery code after a root rotation.** Rotation drops the recovery wrapper and the client
+   cannot re-wrap it without the code. The method stays (it still finds the account) but no longer
+   unlocks until the user regenerates the code. An alternative is to delete the method with the
+   wrapper; that is not done today.

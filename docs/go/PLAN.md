@@ -99,7 +99,7 @@ is merged (server-confirmed contacts; start a `watchContacts` collector only aft
 ## Owner decisions (2026-12-20)
 - S-a: merge go/social → main and tag the Go module `go/vX.Y.Z` (first `go/v0.1.0`) once the hold lifts.
 - S-b recovery: add a user-held recovery code as a new unlock kind (non-custodial). Required before
-  real private mail.
+  real private mail. Built on `feat/recovery-code` (local): login-v2.md §2.5 and §5.12.
 - S-b/6 compromised account key removing methods: accepted for v1; notify other devices later.
 - S-c login HMAC secret: deployment secret manager plus a sealed offline backup; rotate by version,
   re-hashing on next login.

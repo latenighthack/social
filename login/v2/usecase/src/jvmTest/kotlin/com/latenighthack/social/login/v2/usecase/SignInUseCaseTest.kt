@@ -17,7 +17,9 @@ import com.latenighthack.social.account.domain.AccountKeySource
 import com.latenighthack.social.account.domain.AccountManager.Lifecycle
 import com.latenighthack.social.account.domain.AccountManagerImpl
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Authentication
+import com.latenighthack.social.login.v2.LoginResult
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Enrollment
+import com.latenighthack.social.login.v2.domain.LoginV2Manager.RecoveryCodeResult
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.State
 import com.latenighthack.social.login.v2.domain.LoginV2ManagerImpl
 import com.latenighthack.social.login.v2.testing.FakeLoginPlatform
@@ -125,6 +127,33 @@ class SignInUseCaseTest {
         assertContentEquals(id, assertIs<State.Unlocked>(device.loginManager.state.value).accountId)
         assertTrue(device.feature.calls.isEmpty())
         device.lockers.close()
+    }
+
+    @Test(timeout = 60_000)
+    fun theRecoveryCodeSignsInOnANewDevice() = runTestWithServer(Application::attachTestServices) { server, _ ->
+        val original = device(server.rpcClient)
+        val id = original.createWithPhone("+15555550144")
+        val watch = WatchRecoveryCodeUseCase(original.loginManager)
+        assertEquals(false, watch.watch().first())
+        val code = assertIs<RecoveryCodeResult.Created>(CreateRecoveryCodeUseCase(original.loginManager).create()).code
+        assertEquals(true, watch.watch().first())
+
+        val fresh = device(server.rpcClient)
+        val recover = RecoverWithCodeUseCase(fresh.loginManager, fresh.signIn)
+        val wrong = assertIs<SignInResult.Refused>(recover.recover(code.reversed(), fresh.lockers))
+        assertEquals(LoginResult.LOGIN_RESULT_INVALID, wrong.result)
+        assertEquals(State.NoAccount, fresh.loginManager.state.value)
+
+        val result = assertIs<SignInResult.SignedIn>(recover.recover(code, fresh.lockers))
+        assertContentEquals(id, result.accountId)
+        assertContentEquals(id, fresh.account.exportIdentity().accountId)
+        assertContentEquals(id, assertIs<State.Unlocked>(fresh.loginManager.state.value).accountId)
+
+        assertEquals(LoginResult.LOGIN_RESULT_OK, RemoveRecoveryCodeUseCase(original.loginManager).remove())
+        assertEquals(false, watch.watch().first())
+        assertIs<SignInResult.Refused>(RecoverWithCodeUseCase(original.loginManager, original.signIn).recover(code, original.lockers))
+        original.lockers.close()
+        fresh.lockers.close()
     }
 }
 

@@ -13,10 +13,12 @@ import com.latenighthack.social.login.v2.KeyringEnvelope
 import com.latenighthack.social.login.v2.LoginResult
 import com.latenighthack.social.login.v2.MethodKind
 import com.latenighthack.social.login.v2.RemoveMethodRequest
+import com.latenighthack.social.login.v2.SetRecoveryCodeRequest
 import com.latenighthack.social.login.v2.UnlockKind
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Authentication
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Enrollment
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.KeyringResult
+import com.latenighthack.social.login.v2.domain.LoginV2Manager.RecoveryCodeResult
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.State
 import com.latenighthack.social.login.v2.platform.PrfOutput
 import com.latenighthack.social.login.v2.testing.FakeLoginPlatform
@@ -275,6 +277,72 @@ class LoginV2ManagerTest {
         val again = restarted.restarted()
         again.manager.prepare()
         assertEquals(State.NoAccount, again.manager.state.value)
+    }
+
+    @Test
+    fun recoveryCodeAloneRestoresOnABareDevice() = runTest {
+        val first = Device()
+        val accountId = first.createWithPhone()
+        val created = assertIs<RecoveryCodeResult.Created>(first.manager.createRecoveryCode())
+        assertEquals(MethodKind.METHOD_KIND_RECOVERY_CODE, created.method.kind)
+        assertTrue(assertIs<State.Unlocked>(first.manager.state.value).hasRecoveryCode)
+        assertEquals("Created", created.toString())
+
+        // The code is not stored anywhere on the device, and never reached the server.
+        val secret = decodeRecoveryCode(created.code)!!
+        val stored = first.platform.device.values + synced.values
+        assertTrue(stored.none { it.containsRun(secret) || it.contentEquals(created.code.encodeToByteArray()) })
+        val wire = server.requests.filterIsInstance<SetRecoveryCodeRequest>().single().authorization!!.content
+        assertFalse(wire.containsRun(secret))
+
+        // No synced secret, no passkey: only the code.
+        val bare = Device(platform = FakeLoginPlatform(FakePasskeys(), mutableMapOf()))
+        val unlocked = assertIs<Authentication.Unlocked>(bare.manager.recoverWithCode(created.code.lowercase().replace("-", " ")))
+        assertContentEquals(accountId, unlocked.accountId)
+        bare.manager.adopt(unlocked)
+        assertEquals(first.keyring(), bare.keyring())
+        assertEquals(MethodKind.METHOD_KIND_RECOVERY_CODE, unlocked.method.kind)
+    }
+
+    @Test
+    fun aWrongOrMistypedCodeFails() = runTest {
+        val device = Device()
+        device.createWithPhone()
+        val code = assertIs<RecoveryCodeResult.Created>(device.manager.createRecoveryCode()).code
+        val requests = server.requests.size
+        val typo = (if (code[0] == 'A') 'B' else 'A') + code.substring(1)
+        assertEquals(LoginResult.LOGIN_RESULT_INVALID, assertIs<Authentication.Failed>(Device().manager.recoverWithCode(typo)).result)
+        assertEquals(requests, server.requests.size, "a mistyped code is refused before any request")
+        val other = encodeRecoveryCode(ByteArray(16) { 1 })
+        assertEquals(LoginResult.LOGIN_RESULT_INVALID, assertIs<Authentication.Failed>(Device().manager.recoverWithCode(other)).result)
+    }
+
+    @Test
+    fun regeneratingReplacesTheCodeAndRemovingDropsIt() = runTest {
+        val device = Device()
+        val accountId = device.createWithPhone()
+        val old = assertIs<RecoveryCodeResult.Created>(device.manager.createRecoveryCode()).code
+        val next = assertIs<RecoveryCodeResult.Created>(device.manager.createRecoveryCode()).code
+        assertIs<Authentication.Failed>(Device().manager.recoverWithCode(old))
+        assertIs<Authentication.Unlocked>(Device().manager.recoverWithCode(next))
+        assertEquals(1, server.wrappers(accountId).count { it.kind == UnlockKind.UNLOCK_KIND_RECOVERY_CODE })
+
+        assertEquals(LoginResult.LOGIN_RESULT_OK, device.manager.removeRecoveryCode())
+        assertFalse(assertIs<State.Unlocked>(device.manager.state.value).hasRecoveryCode)
+        assertIs<Authentication.Failed>(Device().manager.recoverWithCode(next))
+        assertEquals(LoginResult.LOGIN_RESULT_NOT_FOUND, device.manager.removeRecoveryCode())
+    }
+
+    @Test
+    fun theCodeIsNotRemovedWhenItIsTheOnlyRouteHere() = runTest {
+        val first = Device()
+        first.createWithPhone()
+        val code = assertIs<RecoveryCodeResult.Created>(first.manager.createRecoveryCode()).code
+        val bare = Device(platform = FakeLoginPlatform(FakePasskeys(), mutableMapOf()))
+        bare.manager.adopt(assertIs<Authentication.Unlocked>(bare.manager.recoverWithCode(code)))
+        // On this device nothing else unwraps the root (the platform secret is the first device's).
+        assertEquals(LoginResult.LOGIN_RESULT_LAST_UNLOCK_ROUTE, bare.manager.removeRecoveryCode())
+        assertEquals(LoginResult.LOGIN_RESULT_OK, first.manager.removeRecoveryCode())
     }
 
     @Test

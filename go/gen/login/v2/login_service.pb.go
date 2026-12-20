@@ -36,6 +36,9 @@ const (
 	MethodKind_METHOD_KIND_PHONE MethodKind = 4
 	// A WebAuthn credential (passkey). Subject = the credential's raw id. One method per credential.
 	MethodKind_METHOD_KIND_PASSKEY MethodKind = 5
+	// A user-held recovery code. Subject = the code's lookup id (an HKDF output of the code, never the
+	// code itself). At most one per account; set only by SetRecoveryCode, proven by RecoverWithCode.
+	MethodKind_METHOD_KIND_RECOVERY_CODE MethodKind = 6
 )
 
 // Enum value maps for MethodKind.
@@ -46,13 +49,15 @@ var (
 		2: "METHOD_KIND_GOOGLE",
 		4: "METHOD_KIND_PHONE",
 		5: "METHOD_KIND_PASSKEY",
+		6: "METHOD_KIND_RECOVERY_CODE",
 	}
 	MethodKind_value = map[string]int32{
-		"METHOD_KIND_UNSPECIFIED": 0,
-		"METHOD_KIND_APPLE":       1,
-		"METHOD_KIND_GOOGLE":      2,
-		"METHOD_KIND_PHONE":       4,
-		"METHOD_KIND_PASSKEY":     5,
+		"METHOD_KIND_UNSPECIFIED":   0,
+		"METHOD_KIND_APPLE":         1,
+		"METHOD_KIND_GOOGLE":        2,
+		"METHOD_KIND_PHONE":         4,
+		"METHOD_KIND_PASSKEY":       5,
+		"METHOD_KIND_RECOVERY_CODE": 6,
 	}
 )
 
@@ -200,8 +205,8 @@ const (
 	NoncePurpose_NONCE_PURPOSE_UNSPECIFIED NoncePurpose = 0
 	// Bound into a native Apple / Google auth request and checked against the id token's `nonce`.
 	NoncePurpose_NONCE_PURPOSE_OIDC NoncePurpose = 1
-	// Carried as AccountAuthorization.challenge for ListMethods, RemoveMethod, PutWrappedKeyring and
-	// GetWrappedKeyring.
+	// Carried as AccountAuthorization.challenge for ListMethods, RemoveMethod, PutWrappedKeyring,
+	// GetWrappedKeyring and SetRecoveryCode.
 	NoncePurpose_NONCE_PURPOSE_ACCOUNT_PROOF NoncePurpose = 2
 )
 
@@ -259,6 +264,10 @@ const (
 	// KEK from the WebAuthn PRF output of one passkey credential, evaluated on the fixed protocol PRF
 	// input SHA-256("social/login/v2/passkey-prf/v1") (the same for every credential).
 	UnlockKind_UNLOCK_KIND_PASSKEY_PRF UnlockKind = 2
+	// KEK from the secret in the user's recovery code (see the doc for the code format and HKDF labels).
+	// unlock_id equals the recovery-code method's method_id; the wrapper is replaced when the code is
+	// regenerated and deleted with the method.
+	UnlockKind_UNLOCK_KIND_RECOVERY_CODE UnlockKind = 3
 )
 
 // Enum value maps for UnlockKind.
@@ -267,11 +276,13 @@ var (
 		0: "UNLOCK_KIND_UNSPECIFIED",
 		1: "UNLOCK_KIND_PLATFORM_SECRET",
 		2: "UNLOCK_KIND_PASSKEY_PRF",
+		3: "UNLOCK_KIND_RECOVERY_CODE",
 	}
 	UnlockKind_value = map[string]int32{
 		"UNLOCK_KIND_UNSPECIFIED":     0,
 		"UNLOCK_KIND_PLATFORM_SECRET": 1,
 		"UNLOCK_KIND_PASSKEY_PRF":     2,
+		"UNLOCK_KIND_RECOVERY_CODE":   3,
 	}
 )
 
@@ -548,7 +559,8 @@ type MethodInfo struct {
 	MethodId []byte     `protobuf:"bytes,1,opt,name=method_id,json=methodId,proto3" json:"method_id,omitempty"`
 	Kind     MethodKind `protobuf:"varint,2,opt,name=kind,proto3,enum=com.latenighthack.social.login.v2.MethodKind" json:"kind,omitempty"`
 	// Redacted, display-only label computed by the server at binding: "•••• 12" (last two digits) for
-	// phone, the provider name for Apple / Google, the registration display name for a passkey.
+	// phone, the provider name for Apple / Google, the registration display name for a passkey,
+	// "Recovery code" for a recovery code.
 	Label            string `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
 	CreatedAtMillis  int64  `protobuf:"varint,4,opt,name=created_at_millis,json=createdAtMillis,proto3" json:"created_at_millis,omitempty"`
 	LastUsedAtMillis int64  `protobuf:"varint,5,opt,name=last_used_at_millis,json=lastUsedAtMillis,proto3" json:"last_used_at_millis,omitempty"`
@@ -833,8 +845,8 @@ type AccountAuthorization struct {
 	// The 33-byte compressed secp256r1 account public key that signed this payload.
 	AccountId []byte `protobuf:"bytes,2,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
 	// A NONCE_PURPOSE_ACCOUNT_PROOF nonce from RequestNonce (single use) for ListMethods, RemoveMethod,
-	// PutWrappedKeyring and GetWrappedKeyring. Empty for CreateAccount and Bind, whose freshness comes
-	// from the bind ticket.
+	// PutWrappedKeyring, GetWrappedKeyring and SetRecoveryCode. Empty for CreateAccount and Bind, whose
+	// freshness comes from the bind ticket.
 	Challenge string `protobuf:"bytes,3,opt,name=challenge,proto3" json:"challenge,omitempty"`
 	// SHA-256 of the raw bind ticket for CreateAccount and Bind; empty otherwise. The raw ticket is
 	// sent beside the authorization and must hash to this value.
@@ -849,6 +861,7 @@ type AccountAuthorization struct {
 	//	*AccountAuthorization_RemoveMethod
 	//	*AccountAuthorization_PutWrappedKeyring
 	//	*AccountAuthorization_GetWrappedKeyring
+	//	*AccountAuthorization_SetRecoveryCode
 	Operation     isAccountAuthorization_Operation `protobuf_oneof:"operation"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -973,6 +986,15 @@ func (x *AccountAuthorization) GetGetWrappedKeyring() *GetWrappedKeyringOperatio
 	return nil
 }
 
+func (x *AccountAuthorization) GetSetRecoveryCode() *SetRecoveryCodeOperation {
+	if x != nil {
+		if x, ok := x.Operation.(*AccountAuthorization_SetRecoveryCode); ok {
+			return x.SetRecoveryCode
+		}
+	}
+	return nil
+}
+
 type isAccountAuthorization_Operation interface {
 	isAccountAuthorization_Operation()
 }
@@ -1001,6 +1023,10 @@ type AccountAuthorization_GetWrappedKeyring struct {
 	GetWrappedKeyring *GetWrappedKeyringOperation `protobuf:"bytes,15,opt,name=get_wrapped_keyring,json=getWrappedKeyring,proto3,oneof"`
 }
 
+type AccountAuthorization_SetRecoveryCode struct {
+	SetRecoveryCode *SetRecoveryCodeOperation `protobuf:"bytes,16,opt,name=set_recovery_code,json=setRecoveryCode,proto3,oneof"`
+}
+
 func (*AccountAuthorization_CreateAccount) isAccountAuthorization_Operation() {}
 
 func (*AccountAuthorization_Bind) isAccountAuthorization_Operation() {}
@@ -1012,6 +1038,8 @@ func (*AccountAuthorization_RemoveMethod) isAccountAuthorization_Operation() {}
 func (*AccountAuthorization_PutWrappedKeyring) isAccountAuthorization_Operation() {}
 
 func (*AccountAuthorization_GetWrappedKeyring) isAccountAuthorization_Operation() {}
+
+func (*AccountAuthorization_SetRecoveryCode) isAccountAuthorization_Operation() {}
 
 // Register a new account with the ticket's method as its first method. The signature proves
 // possession of the client-generated account key.
@@ -1316,6 +1344,74 @@ func (*GetWrappedKeyringOperation) Descriptor() ([]byte, []int) {
 	return file_login_v2_login_service_proto_rawDescGZIP(), []int{13}
 }
 
+// Create the account's recovery code, or replace it (the old code stops working in the same
+// transaction). The client generated the code, showed it to the user once and derived both values
+// below from it; the code itself is never sent.
+type SetRecoveryCodeOperation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// HKDF(code secret, info = PAE("social/login/v2/recovery-code/lookup-id")): 32 bytes. Stored only as
+	// the keyed identifier HMAC. It cannot be used to derive the wrapper's KEK.
+	LookupId []byte `protobuf:"bytes,1,opt,name=lookup_id,json=lookupId,proto3" json:"lookup_id,omitempty"`
+	// The UNLOCK_KIND_RECOVERY_CODE wrapper of the current root generation. Its client-chosen random
+	// unlock_id becomes the recovery-code method's method_id. Never logged.
+	Wrapper *RootWrapper `protobuf:"bytes,2,opt,name=wrapper,proto3" json:"wrapper,omitempty"`
+	// Must equal the stored keyring revision (the wrapper was made against it).
+	ExpectedRevision int64 `protobuf:"varint,3,opt,name=expected_revision,json=expectedRevision,proto3" json:"expected_revision,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *SetRecoveryCodeOperation) Reset() {
+	*x = SetRecoveryCodeOperation{}
+	mi := &file_login_v2_login_service_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetRecoveryCodeOperation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetRecoveryCodeOperation) ProtoMessage() {}
+
+func (x *SetRecoveryCodeOperation) ProtoReflect() protoreflect.Message {
+	mi := &file_login_v2_login_service_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetRecoveryCodeOperation.ProtoReflect.Descriptor instead.
+func (*SetRecoveryCodeOperation) Descriptor() ([]byte, []int) {
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *SetRecoveryCodeOperation) GetLookupId() []byte {
+	if x != nil {
+		return x.LookupId
+	}
+	return nil
+}
+
+func (x *SetRecoveryCodeOperation) GetWrapper() *RootWrapper {
+	if x != nil {
+		return x.Wrapper
+	}
+	return nil
+}
+
+func (x *SetRecoveryCodeOperation) GetExpectedRevision() int64 {
+	if x != nil {
+		return x.ExpectedRevision
+	}
+	return 0
+}
+
 type RequestNonceRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Purpose       NoncePurpose           `protobuf:"varint,1,opt,name=purpose,proto3,enum=com.latenighthack.social.login.v2.NoncePurpose" json:"purpose,omitempty"`
@@ -1325,7 +1421,7 @@ type RequestNonceRequest struct {
 
 func (x *RequestNonceRequest) Reset() {
 	*x = RequestNonceRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[14]
+	mi := &file_login_v2_login_service_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1337,7 +1433,7 @@ func (x *RequestNonceRequest) String() string {
 func (*RequestNonceRequest) ProtoMessage() {}
 
 func (x *RequestNonceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[14]
+	mi := &file_login_v2_login_service_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1350,7 +1446,7 @@ func (x *RequestNonceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestNonceRequest.ProtoReflect.Descriptor instead.
 func (*RequestNonceRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{14}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RequestNonceRequest) GetPurpose() NoncePurpose {
@@ -1374,7 +1470,7 @@ type RequestNonceResponse struct {
 
 func (x *RequestNonceResponse) Reset() {
 	*x = RequestNonceResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[15]
+	mi := &file_login_v2_login_service_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1386,7 +1482,7 @@ func (x *RequestNonceResponse) String() string {
 func (*RequestNonceResponse) ProtoMessage() {}
 
 func (x *RequestNonceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[15]
+	mi := &file_login_v2_login_service_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1399,7 +1495,7 @@ func (x *RequestNonceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestNonceResponse.ProtoReflect.Descriptor instead.
 func (*RequestNonceResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{15}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *RequestNonceResponse) GetResult() LoginResult {
@@ -1439,7 +1535,7 @@ type AuthenticateSocialRequest struct {
 
 func (x *AuthenticateSocialRequest) Reset() {
 	*x = AuthenticateSocialRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[16]
+	mi := &file_login_v2_login_service_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1451,7 +1547,7 @@ func (x *AuthenticateSocialRequest) String() string {
 func (*AuthenticateSocialRequest) ProtoMessage() {}
 
 func (x *AuthenticateSocialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[16]
+	mi := &file_login_v2_login_service_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1464,7 +1560,7 @@ func (x *AuthenticateSocialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthenticateSocialRequest.ProtoReflect.Descriptor instead.
 func (*AuthenticateSocialRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{16}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *AuthenticateSocialRequest) GetKind() MethodKind {
@@ -1500,7 +1596,7 @@ type StartPhoneCodeRequest struct {
 
 func (x *StartPhoneCodeRequest) Reset() {
 	*x = StartPhoneCodeRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[17]
+	mi := &file_login_v2_login_service_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1512,7 +1608,7 @@ func (x *StartPhoneCodeRequest) String() string {
 func (*StartPhoneCodeRequest) ProtoMessage() {}
 
 func (x *StartPhoneCodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[17]
+	mi := &file_login_v2_login_service_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1525,7 +1621,7 @@ func (x *StartPhoneCodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartPhoneCodeRequest.ProtoReflect.Descriptor instead.
 func (*StartPhoneCodeRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{17}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *StartPhoneCodeRequest) GetPhoneNumber() string {
@@ -1554,7 +1650,7 @@ type StartPhoneCodeResponse struct {
 
 func (x *StartPhoneCodeResponse) Reset() {
 	*x = StartPhoneCodeResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[18]
+	mi := &file_login_v2_login_service_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1566,7 +1662,7 @@ func (x *StartPhoneCodeResponse) String() string {
 func (*StartPhoneCodeResponse) ProtoMessage() {}
 
 func (x *StartPhoneCodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[18]
+	mi := &file_login_v2_login_service_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1579,7 +1675,7 @@ func (x *StartPhoneCodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartPhoneCodeResponse.ProtoReflect.Descriptor instead.
 func (*StartPhoneCodeResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{18}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *StartPhoneCodeResponse) GetResult() LoginResult {
@@ -1608,7 +1704,7 @@ type VerifyPhoneCodeRequest struct {
 
 func (x *VerifyPhoneCodeRequest) Reset() {
 	*x = VerifyPhoneCodeRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[19]
+	mi := &file_login_v2_login_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1620,7 +1716,7 @@ func (x *VerifyPhoneCodeRequest) String() string {
 func (*VerifyPhoneCodeRequest) ProtoMessage() {}
 
 func (x *VerifyPhoneCodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[19]
+	mi := &file_login_v2_login_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1633,7 +1729,7 @@ func (x *VerifyPhoneCodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyPhoneCodeRequest.ProtoReflect.Descriptor instead.
 func (*VerifyPhoneCodeRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{19}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *VerifyPhoneCodeRequest) GetPhoneNumber() string {
@@ -1668,7 +1764,7 @@ type BeginPasskeyRegistrationRequest struct {
 
 func (x *BeginPasskeyRegistrationRequest) Reset() {
 	*x = BeginPasskeyRegistrationRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[20]
+	mi := &file_login_v2_login_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1680,7 +1776,7 @@ func (x *BeginPasskeyRegistrationRequest) String() string {
 func (*BeginPasskeyRegistrationRequest) ProtoMessage() {}
 
 func (x *BeginPasskeyRegistrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[20]
+	mi := &file_login_v2_login_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1693,7 +1789,7 @@ func (x *BeginPasskeyRegistrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginPasskeyRegistrationRequest.ProtoReflect.Descriptor instead.
 func (*BeginPasskeyRegistrationRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{20}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *BeginPasskeyRegistrationRequest) GetDisplayName() string {
@@ -1718,7 +1814,7 @@ type BeginPasskeyRegistrationResponse struct {
 
 func (x *BeginPasskeyRegistrationResponse) Reset() {
 	*x = BeginPasskeyRegistrationResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[21]
+	mi := &file_login_v2_login_service_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1730,7 +1826,7 @@ func (x *BeginPasskeyRegistrationResponse) String() string {
 func (*BeginPasskeyRegistrationResponse) ProtoMessage() {}
 
 func (x *BeginPasskeyRegistrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[21]
+	mi := &file_login_v2_login_service_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1743,7 +1839,7 @@ func (x *BeginPasskeyRegistrationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginPasskeyRegistrationResponse.ProtoReflect.Descriptor instead.
 func (*BeginPasskeyRegistrationResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{21}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *BeginPasskeyRegistrationResponse) GetResult() LoginResult {
@@ -1781,7 +1877,7 @@ type FinishPasskeyRegistrationRequest struct {
 
 func (x *FinishPasskeyRegistrationRequest) Reset() {
 	*x = FinishPasskeyRegistrationRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[22]
+	mi := &file_login_v2_login_service_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1793,7 +1889,7 @@ func (x *FinishPasskeyRegistrationRequest) String() string {
 func (*FinishPasskeyRegistrationRequest) ProtoMessage() {}
 
 func (x *FinishPasskeyRegistrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[22]
+	mi := &file_login_v2_login_service_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1806,7 +1902,7 @@ func (x *FinishPasskeyRegistrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishPasskeyRegistrationRequest.ProtoReflect.Descriptor instead.
 func (*FinishPasskeyRegistrationRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{22}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *FinishPasskeyRegistrationRequest) GetCeremonyId() []byte {
@@ -1835,7 +1931,7 @@ type BeginPasskeyAssertionRequest struct {
 
 func (x *BeginPasskeyAssertionRequest) Reset() {
 	*x = BeginPasskeyAssertionRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[23]
+	mi := &file_login_v2_login_service_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1847,7 +1943,7 @@ func (x *BeginPasskeyAssertionRequest) String() string {
 func (*BeginPasskeyAssertionRequest) ProtoMessage() {}
 
 func (x *BeginPasskeyAssertionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[23]
+	mi := &file_login_v2_login_service_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1860,7 +1956,7 @@ func (x *BeginPasskeyAssertionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginPasskeyAssertionRequest.ProtoReflect.Descriptor instead.
 func (*BeginPasskeyAssertionRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{23}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *BeginPasskeyAssertionRequest) GetCredentialIds() [][]byte {
@@ -1883,7 +1979,7 @@ type BeginPasskeyAssertionResponse struct {
 
 func (x *BeginPasskeyAssertionResponse) Reset() {
 	*x = BeginPasskeyAssertionResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[24]
+	mi := &file_login_v2_login_service_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1895,7 +1991,7 @@ func (x *BeginPasskeyAssertionResponse) String() string {
 func (*BeginPasskeyAssertionResponse) ProtoMessage() {}
 
 func (x *BeginPasskeyAssertionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[24]
+	mi := &file_login_v2_login_service_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1908,7 +2004,7 @@ func (x *BeginPasskeyAssertionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginPasskeyAssertionResponse.ProtoReflect.Descriptor instead.
 func (*BeginPasskeyAssertionResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{24}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *BeginPasskeyAssertionResponse) GetResult() LoginResult {
@@ -1945,7 +2041,7 @@ type FinishPasskeyAssertionRequest struct {
 
 func (x *FinishPasskeyAssertionRequest) Reset() {
 	*x = FinishPasskeyAssertionRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[25]
+	mi := &file_login_v2_login_service_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1957,7 +2053,7 @@ func (x *FinishPasskeyAssertionRequest) String() string {
 func (*FinishPasskeyAssertionRequest) ProtoMessage() {}
 
 func (x *FinishPasskeyAssertionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[25]
+	mi := &file_login_v2_login_service_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1970,7 +2066,7 @@ func (x *FinishPasskeyAssertionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishPasskeyAssertionRequest.ProtoReflect.Descriptor instead.
 func (*FinishPasskeyAssertionRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{25}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *FinishPasskeyAssertionRequest) GetCeremonyId() []byte {
@@ -1987,7 +2083,7 @@ func (x *FinishPasskeyAssertionRequest) GetCredentialJson() string {
 	return ""
 }
 
-// The result of proving a method (social, phone or passkey assertion / registration).
+// The result of proving a method (social, phone, passkey assertion / registration or recovery code).
 type AuthenticateResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Result LoginResult            `protobuf:"varint,1,opt,name=result,proto3,enum=com.latenighthack.social.login.v2.LoginResult" json:"result,omitempty"`
@@ -2011,7 +2107,7 @@ type AuthenticateResponse struct {
 
 func (x *AuthenticateResponse) Reset() {
 	*x = AuthenticateResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[26]
+	mi := &file_login_v2_login_service_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2023,7 +2119,7 @@ func (x *AuthenticateResponse) String() string {
 func (*AuthenticateResponse) ProtoMessage() {}
 
 func (x *AuthenticateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[26]
+	mi := &file_login_v2_login_service_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2036,7 +2132,7 @@ func (x *AuthenticateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthenticateResponse.ProtoReflect.Descriptor instead.
 func (*AuthenticateResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{26}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *AuthenticateResponse) GetResult() LoginResult {
@@ -2093,7 +2189,7 @@ type CreateAccountRequest struct {
 
 func (x *CreateAccountRequest) Reset() {
 	*x = CreateAccountRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[27]
+	mi := &file_login_v2_login_service_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2105,7 +2201,7 @@ func (x *CreateAccountRequest) String() string {
 func (*CreateAccountRequest) ProtoMessage() {}
 
 func (x *CreateAccountRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[27]
+	mi := &file_login_v2_login_service_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2118,7 +2214,7 @@ func (x *CreateAccountRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateAccountRequest.ProtoReflect.Descriptor instead.
 func (*CreateAccountRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{27}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *CreateAccountRequest) GetBindTicket() []byte {
@@ -2146,7 +2242,7 @@ type CreateAccountResponse struct {
 
 func (x *CreateAccountResponse) Reset() {
 	*x = CreateAccountResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[28]
+	mi := &file_login_v2_login_service_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2158,7 +2254,7 @@ func (x *CreateAccountResponse) String() string {
 func (*CreateAccountResponse) ProtoMessage() {}
 
 func (x *CreateAccountResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[28]
+	mi := &file_login_v2_login_service_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2171,7 +2267,7 @@ func (x *CreateAccountResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateAccountResponse.ProtoReflect.Descriptor instead.
 func (*CreateAccountResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{28}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *CreateAccountResponse) GetResult() LoginResult {
@@ -2199,7 +2295,7 @@ type BindRequest struct {
 
 func (x *BindRequest) Reset() {
 	*x = BindRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[29]
+	mi := &file_login_v2_login_service_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2211,7 +2307,7 @@ func (x *BindRequest) String() string {
 func (*BindRequest) ProtoMessage() {}
 
 func (x *BindRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[29]
+	mi := &file_login_v2_login_service_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2224,7 +2320,7 @@ func (x *BindRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BindRequest.ProtoReflect.Descriptor instead.
 func (*BindRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{29}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *BindRequest) GetBindTicket() []byte {
@@ -2253,7 +2349,7 @@ type BindResponse struct {
 
 func (x *BindResponse) Reset() {
 	*x = BindResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[30]
+	mi := &file_login_v2_login_service_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2265,7 +2361,7 @@ func (x *BindResponse) String() string {
 func (*BindResponse) ProtoMessage() {}
 
 func (x *BindResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[30]
+	mi := &file_login_v2_login_service_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2278,7 +2374,7 @@ func (x *BindResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BindResponse.ProtoReflect.Descriptor instead.
 func (*BindResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{30}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *BindResponse) GetResult() LoginResult {
@@ -2305,7 +2401,7 @@ type ListMethodsRequest struct {
 
 func (x *ListMethodsRequest) Reset() {
 	*x = ListMethodsRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[31]
+	mi := &file_login_v2_login_service_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2317,7 +2413,7 @@ func (x *ListMethodsRequest) String() string {
 func (*ListMethodsRequest) ProtoMessage() {}
 
 func (x *ListMethodsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[31]
+	mi := &file_login_v2_login_service_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2330,7 +2426,7 @@ func (x *ListMethodsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListMethodsRequest.ProtoReflect.Descriptor instead.
 func (*ListMethodsRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{31}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ListMethodsRequest) GetAuthorization() *v1.SignedContent {
@@ -2349,13 +2445,14 @@ type ListMethodsResponse struct {
 	KeyringRevision        int64 `protobuf:"varint,3,opt,name=keyring_revision,json=keyringRevision,proto3" json:"keyring_revision,omitempty"`
 	PlatformSecretWrappers int32 `protobuf:"varint,4,opt,name=platform_secret_wrappers,json=platformSecretWrappers,proto3" json:"platform_secret_wrappers,omitempty"`
 	PasskeyPrfWrappers     int32 `protobuf:"varint,5,opt,name=passkey_prf_wrappers,json=passkeyPrfWrappers,proto3" json:"passkey_prf_wrappers,omitempty"`
+	RecoveryCodeWrappers   int32 `protobuf:"varint,6,opt,name=recovery_code_wrappers,json=recoveryCodeWrappers,proto3" json:"recovery_code_wrappers,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ListMethodsResponse) Reset() {
 	*x = ListMethodsResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[32]
+	mi := &file_login_v2_login_service_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2367,7 +2464,7 @@ func (x *ListMethodsResponse) String() string {
 func (*ListMethodsResponse) ProtoMessage() {}
 
 func (x *ListMethodsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[32]
+	mi := &file_login_v2_login_service_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2380,7 +2477,7 @@ func (x *ListMethodsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListMethodsResponse.ProtoReflect.Descriptor instead.
 func (*ListMethodsResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{32}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ListMethodsResponse) GetResult() LoginResult {
@@ -2418,6 +2515,13 @@ func (x *ListMethodsResponse) GetPasskeyPrfWrappers() int32 {
 	return 0
 }
 
+func (x *ListMethodsResponse) GetRecoveryCodeWrappers() int32 {
+	if x != nil {
+		return x.RecoveryCodeWrappers
+	}
+	return 0
+}
+
 type RemoveMethodRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// SignedContent(label 7) over AccountAuthorization{ remove_method, challenge }.
@@ -2428,7 +2532,7 @@ type RemoveMethodRequest struct {
 
 func (x *RemoveMethodRequest) Reset() {
 	*x = RemoveMethodRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[33]
+	mi := &file_login_v2_login_service_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2440,7 +2544,7 @@ func (x *RemoveMethodRequest) String() string {
 func (*RemoveMethodRequest) ProtoMessage() {}
 
 func (x *RemoveMethodRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[33]
+	mi := &file_login_v2_login_service_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2453,7 +2557,7 @@ func (x *RemoveMethodRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveMethodRequest.ProtoReflect.Descriptor instead.
 func (*RemoveMethodRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{33}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *RemoveMethodRequest) GetAuthorization() *v1.SignedContent {
@@ -2472,7 +2576,7 @@ type RemoveMethodResponse struct {
 
 func (x *RemoveMethodResponse) Reset() {
 	*x = RemoveMethodResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[34]
+	mi := &file_login_v2_login_service_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2484,7 +2588,7 @@ func (x *RemoveMethodResponse) String() string {
 func (*RemoveMethodResponse) ProtoMessage() {}
 
 func (x *RemoveMethodResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[34]
+	mi := &file_login_v2_login_service_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2497,7 +2601,7 @@ func (x *RemoveMethodResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveMethodResponse.ProtoReflect.Descriptor instead.
 func (*RemoveMethodResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{34}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *RemoveMethodResponse) GetResult() LoginResult {
@@ -2517,7 +2621,7 @@ type PutWrappedKeyringRequest struct {
 
 func (x *PutWrappedKeyringRequest) Reset() {
 	*x = PutWrappedKeyringRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[35]
+	mi := &file_login_v2_login_service_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2529,7 +2633,7 @@ func (x *PutWrappedKeyringRequest) String() string {
 func (*PutWrappedKeyringRequest) ProtoMessage() {}
 
 func (x *PutWrappedKeyringRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[35]
+	mi := &file_login_v2_login_service_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2542,7 +2646,7 @@ func (x *PutWrappedKeyringRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutWrappedKeyringRequest.ProtoReflect.Descriptor instead.
 func (*PutWrappedKeyringRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{35}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *PutWrappedKeyringRequest) GetAuthorization() *v1.SignedContent {
@@ -2563,7 +2667,7 @@ type PutWrappedKeyringResponse struct {
 
 func (x *PutWrappedKeyringResponse) Reset() {
 	*x = PutWrappedKeyringResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[36]
+	mi := &file_login_v2_login_service_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2575,7 +2679,7 @@ func (x *PutWrappedKeyringResponse) String() string {
 func (*PutWrappedKeyringResponse) ProtoMessage() {}
 
 func (x *PutWrappedKeyringResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[36]
+	mi := &file_login_v2_login_service_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2588,7 +2692,7 @@ func (x *PutWrappedKeyringResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutWrappedKeyringResponse.ProtoReflect.Descriptor instead.
 func (*PutWrappedKeyringResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{36}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *PutWrappedKeyringResponse) GetResult() LoginResult {
@@ -2615,7 +2719,7 @@ type GetWrappedKeyringRequest struct {
 
 func (x *GetWrappedKeyringRequest) Reset() {
 	*x = GetWrappedKeyringRequest{}
-	mi := &file_login_v2_login_service_proto_msgTypes[37]
+	mi := &file_login_v2_login_service_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2627,7 +2731,7 @@ func (x *GetWrappedKeyringRequest) String() string {
 func (*GetWrappedKeyringRequest) ProtoMessage() {}
 
 func (x *GetWrappedKeyringRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[37]
+	mi := &file_login_v2_login_service_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2640,7 +2744,7 @@ func (x *GetWrappedKeyringRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWrappedKeyringRequest.ProtoReflect.Descriptor instead.
 func (*GetWrappedKeyringRequest) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{37}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *GetWrappedKeyringRequest) GetAuthorization() *v1.SignedContent {
@@ -2660,7 +2764,7 @@ type GetWrappedKeyringResponse struct {
 
 func (x *GetWrappedKeyringResponse) Reset() {
 	*x = GetWrappedKeyringResponse{}
-	mi := &file_login_v2_login_service_proto_msgTypes[38]
+	mi := &file_login_v2_login_service_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2672,7 +2776,7 @@ func (x *GetWrappedKeyringResponse) String() string {
 func (*GetWrappedKeyringResponse) ProtoMessage() {}
 
 func (x *GetWrappedKeyringResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[38]
+	mi := &file_login_v2_login_service_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2685,7 +2789,7 @@ func (x *GetWrappedKeyringResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWrappedKeyringResponse.ProtoReflect.Descriptor instead.
 func (*GetWrappedKeyringResponse) Descriptor() ([]byte, []int) {
-	return file_login_v2_login_service_proto_rawDescGZIP(), []int{38}
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *GetWrappedKeyringResponse) GetResult() LoginResult {
@@ -2698,6 +2802,149 @@ func (x *GetWrappedKeyringResponse) GetResult() LoginResult {
 func (x *GetWrappedKeyringResponse) GetKeyring() *WrappedKeyring {
 	if x != nil {
 		return x.Keyring
+	}
+	return nil
+}
+
+type SetRecoveryCodeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SignedContent(label 7) over AccountAuthorization{ set_recovery_code, challenge }.
+	Authorization *v1.SignedContent `protobuf:"bytes,1,opt,name=authorization,proto3" json:"authorization,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetRecoveryCodeRequest) Reset() {
+	*x = SetRecoveryCodeRequest{}
+	mi := &file_login_v2_login_service_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetRecoveryCodeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetRecoveryCodeRequest) ProtoMessage() {}
+
+func (x *SetRecoveryCodeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_login_v2_login_service_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetRecoveryCodeRequest.ProtoReflect.Descriptor instead.
+func (*SetRecoveryCodeRequest) Descriptor() ([]byte, []int) {
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *SetRecoveryCodeRequest) GetAuthorization() *v1.SignedContent {
+	if x != nil {
+		return x.Authorization
+	}
+	return nil
+}
+
+type SetRecoveryCodeResponse struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Result LoginResult            `protobuf:"varint,1,opt,name=result,proto3,enum=com.latenighthack.social.login.v2.LoginResult" json:"result,omitempty"`
+	// OK: the account's recovery-code method (its method_id is the wrapper's unlock_id).
+	Method        *MethodInfo `protobuf:"bytes,2,opt,name=method,proto3" json:"method,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetRecoveryCodeResponse) Reset() {
+	*x = SetRecoveryCodeResponse{}
+	mi := &file_login_v2_login_service_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetRecoveryCodeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetRecoveryCodeResponse) ProtoMessage() {}
+
+func (x *SetRecoveryCodeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_login_v2_login_service_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetRecoveryCodeResponse.ProtoReflect.Descriptor instead.
+func (*SetRecoveryCodeResponse) Descriptor() ([]byte, []int) {
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *SetRecoveryCodeResponse) GetResult() LoginResult {
+	if x != nil {
+		return x.Result
+	}
+	return LoginResult_LOGIN_RESULT_UNSPECIFIED
+}
+
+func (x *SetRecoveryCodeResponse) GetMethod() *MethodInfo {
+	if x != nil {
+		return x.Method
+	}
+	return nil
+}
+
+type RecoverWithCodeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte lookup id derived from the user's recovery code. Never logged.
+	LookupId      []byte `protobuf:"bytes,1,opt,name=lookup_id,json=lookupId,proto3" json:"lookup_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecoverWithCodeRequest) Reset() {
+	*x = RecoverWithCodeRequest{}
+	mi := &file_login_v2_login_service_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecoverWithCodeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecoverWithCodeRequest) ProtoMessage() {}
+
+func (x *RecoverWithCodeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_login_v2_login_service_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecoverWithCodeRequest.ProtoReflect.Descriptor instead.
+func (*RecoverWithCodeRequest) Descriptor() ([]byte, []int) {
+	return file_login_v2_login_service_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *RecoverWithCodeRequest) GetLookupId() []byte {
+	if x != nil {
+		return x.LookupId
 	}
 	return nil
 }
@@ -2718,7 +2965,7 @@ type Keyring_KeyringSecret struct {
 
 func (x *Keyring_KeyringSecret) Reset() {
 	*x = Keyring_KeyringSecret{}
-	mi := &file_login_v2_login_service_proto_msgTypes[39]
+	mi := &file_login_v2_login_service_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2730,7 +2977,7 @@ func (x *Keyring_KeyringSecret) String() string {
 func (*Keyring_KeyringSecret) ProtoMessage() {}
 
 func (x *Keyring_KeyringSecret) ProtoReflect() protoreflect.Message {
-	mi := &file_login_v2_login_service_proto_msgTypes[39]
+	mi := &file_login_v2_login_service_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2835,7 +3082,7 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"generation\x12\x16\n" +
 	"\x06secret\x18\x03 \x01(\fR\x06secret\x12*\n" +
 	"\x11created_at_millis\x18\x04 \x01(\x03R\x0fcreatedAtMillis\x12\x18\n" +
-	"\aretired\x18\x05 \x01(\bR\aretired\"\xf3\x05\n" +
+	"\aretired\x18\x05 \x01(\bR\aretired\"\xde\x06\n" +
 	"\x14AccountAuthorization\x12\x1a\n" +
 	"\baudience\x18\x01 \x01(\tR\baudience\x12\x1d\n" +
 	"\n" +
@@ -2848,7 +3095,8 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\flist_methods\x18\f \x01(\v27.com.latenighthack.social.login.v2.ListMethodsOperationH\x00R\vlistMethods\x12_\n" +
 	"\rremove_method\x18\r \x01(\v28.com.latenighthack.social.login.v2.RemoveMethodOperationH\x00R\fremoveMethod\x12o\n" +
 	"\x13put_wrapped_keyring\x18\x0e \x01(\v2=.com.latenighthack.social.login.v2.PutWrappedKeyringOperationH\x00R\x11putWrappedKeyring\x12o\n" +
-	"\x13get_wrapped_keyring\x18\x0f \x01(\v2=.com.latenighthack.social.login.v2.GetWrappedKeyringOperationH\x00R\x11getWrappedKeyringB\v\n" +
+	"\x13get_wrapped_keyring\x18\x0f \x01(\v2=.com.latenighthack.social.login.v2.GetWrappedKeyringOperationH\x00R\x11getWrappedKeyring\x12i\n" +
+	"\x11set_recovery_code\x18\x10 \x01(\v2;.com.latenighthack.social.login.v2.SetRecoveryCodeOperationH\x00R\x0fsetRecoveryCodeB\v\n" +
 	"\toperation\"\xb2\x01\n" +
 	"\x16CreateAccountOperation\x12L\n" +
 	"\akeyring\x18\x01 \x01(\v22.com.latenighthack.social.login.v2.KeyringEnvelopeR\akeyring\x12J\n" +
@@ -2864,7 +3112,11 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\akeyring\x18\x02 \x01(\v22.com.latenighthack.social.login.v2.KeyringEnvelopeR\akeyring\x12Q\n" +
 	"\fput_wrappers\x18\x03 \x03(\v2..com.latenighthack.social.login.v2.RootWrapperR\vputWrappers\x12*\n" +
 	"\x11delete_unlock_ids\x18\x04 \x03(\fR\x0fdeleteUnlockIds\"\x1c\n" +
-	"\x1aGetWrappedKeyringOperation\"`\n" +
+	"\x1aGetWrappedKeyringOperation\"\xae\x01\n" +
+	"\x18SetRecoveryCodeOperation\x12\x1b\n" +
+	"\tlookup_id\x18\x01 \x01(\fR\blookupId\x12H\n" +
+	"\awrapper\x18\x02 \x01(\v2..com.latenighthack.social.login.v2.RootWrapperR\awrapper\x12+\n" +
+	"\x11expected_revision\x18\x03 \x01(\x03R\x10expectedRevision\"`\n" +
 	"\x13RequestNonceRequest\x12I\n" +
 	"\apurpose\x18\x01 \x01(\x0e2/.com.latenighthack.social.login.v2.NoncePurposeR\apurpose\"\xa2\x01\n" +
 	"\x14RequestNonceResponse\x12F\n" +
@@ -2931,13 +3183,14 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\x06result\x18\x01 \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x06result\x12E\n" +
 	"\x06method\x18\x02 \x01(\v2-.com.latenighthack.social.login.v2.MethodInfoR\x06method\"m\n" +
 	"\x12ListMethodsRequest\x12W\n" +
-	"\rauthorization\x18\x01 \x01(\v21.com.latenighthack.social.common.v1.SignedContentR\rauthorization\"\xbd\x02\n" +
+	"\rauthorization\x18\x01 \x01(\v21.com.latenighthack.social.common.v1.SignedContentR\rauthorization\"\xf3\x02\n" +
 	"\x13ListMethodsResponse\x12F\n" +
 	"\x06result\x18\x01 \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x06result\x12G\n" +
 	"\amethods\x18\x02 \x03(\v2-.com.latenighthack.social.login.v2.MethodInfoR\amethods\x12)\n" +
 	"\x10keyring_revision\x18\x03 \x01(\x03R\x0fkeyringRevision\x128\n" +
 	"\x18platform_secret_wrappers\x18\x04 \x01(\x05R\x16platformSecretWrappers\x120\n" +
-	"\x14passkey_prf_wrappers\x18\x05 \x01(\x05R\x12passkeyPrfWrappers\"n\n" +
+	"\x14passkey_prf_wrappers\x18\x05 \x01(\x05R\x12passkeyPrfWrappers\x124\n" +
+	"\x16recovery_code_wrappers\x18\x06 \x01(\x05R\x14recoveryCodeWrappers\"n\n" +
 	"\x13RemoveMethodRequest\x12W\n" +
 	"\rauthorization\x18\x01 \x01(\v21.com.latenighthack.social.common.v1.SignedContentR\rauthorization\"^\n" +
 	"\x14RemoveMethodResponse\x12F\n" +
@@ -2951,14 +3204,22 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\rauthorization\x18\x01 \x01(\v21.com.latenighthack.social.common.v1.SignedContentR\rauthorization\"\xb0\x01\n" +
 	"\x19GetWrappedKeyringResponse\x12F\n" +
 	"\x06result\x18\x01 \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x06result\x12K\n" +
-	"\akeyring\x18\x02 \x01(\v21.com.latenighthack.social.login.v2.WrappedKeyringR\akeyring*\xa1\x01\n" +
+	"\akeyring\x18\x02 \x01(\v21.com.latenighthack.social.login.v2.WrappedKeyringR\akeyring\"q\n" +
+	"\x16SetRecoveryCodeRequest\x12W\n" +
+	"\rauthorization\x18\x01 \x01(\v21.com.latenighthack.social.common.v1.SignedContentR\rauthorization\"\xa8\x01\n" +
+	"\x17SetRecoveryCodeResponse\x12F\n" +
+	"\x06result\x18\x01 \x01(\x0e2..com.latenighthack.social.login.v2.LoginResultR\x06result\x12E\n" +
+	"\x06method\x18\x02 \x01(\v2-.com.latenighthack.social.login.v2.MethodInfoR\x06method\"5\n" +
+	"\x16RecoverWithCodeRequest\x12\x1b\n" +
+	"\tlookup_id\x18\x01 \x01(\fR\blookupId*\xc0\x01\n" +
 	"\n" +
 	"MethodKind\x12\x1b\n" +
 	"\x17METHOD_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11METHOD_KIND_APPLE\x10\x01\x12\x16\n" +
 	"\x12METHOD_KIND_GOOGLE\x10\x02\x12\x15\n" +
 	"\x11METHOD_KIND_PHONE\x10\x04\x12\x17\n" +
-	"\x13METHOD_KIND_PASSKEY\x10\x05\"\x04\b\x03\x10\x03*\x11METHOD_KIND_EMAIL*\x9b\x04\n" +
+	"\x13METHOD_KIND_PASSKEY\x10\x05\x12\x1d\n" +
+	"\x19METHOD_KIND_RECOVERY_CODE\x10\x06\"\x04\b\x03\x10\x03*\x11METHOD_KIND_EMAIL*\x9b\x04\n" +
 	"\vLoginResult\x12\x1c\n" +
 	"\x18LOGIN_RESULT_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fLOGIN_RESULT_OK\x10\x01\x12\x1e\n" +
@@ -2981,12 +3242,13 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\fNoncePurpose\x12\x1d\n" +
 	"\x19NONCE_PURPOSE_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12NONCE_PURPOSE_OIDC\x10\x01\x12\x1f\n" +
-	"\x1bNONCE_PURPOSE_ACCOUNT_PROOF\x10\x02*g\n" +
+	"\x1bNONCE_PURPOSE_ACCOUNT_PROOF\x10\x02*\x86\x01\n" +
 	"\n" +
 	"UnlockKind\x12\x1b\n" +
 	"\x17UNLOCK_KIND_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bUNLOCK_KIND_PLATFORM_SECRET\x10\x01\x12\x1b\n" +
-	"\x17UNLOCK_KIND_PASSKEY_PRF\x10\x022\xaa\x0f\n" +
+	"\x17UNLOCK_KIND_PASSKEY_PRF\x10\x02\x12\x1d\n" +
+	"\x19UNLOCK_KIND_RECOVERY_CODE\x10\x032\xbd\x11\n" +
 	"\x05Login\x12\x7f\n" +
 	"\fRequestNonce\x126.com.latenighthack.social.login.v2.RequestNonceRequest\x1a7.com.latenighthack.social.login.v2.RequestNonceResponse\x12\x8b\x01\n" +
 	"\x12AuthenticateSocial\x12<.com.latenighthack.social.login.v2.AuthenticateSocialRequest\x1a7.com.latenighthack.social.login.v2.AuthenticateResponse\x12\x85\x01\n" +
@@ -3001,7 +3263,9 @@ const file_login_v2_login_service_proto_rawDesc = "" +
 	"\vListMethods\x125.com.latenighthack.social.login.v2.ListMethodsRequest\x1a6.com.latenighthack.social.login.v2.ListMethodsResponse\x12\x7f\n" +
 	"\fRemoveMethod\x126.com.latenighthack.social.login.v2.RemoveMethodRequest\x1a7.com.latenighthack.social.login.v2.RemoveMethodResponse\x12\x8e\x01\n" +
 	"\x11PutWrappedKeyring\x12;.com.latenighthack.social.login.v2.PutWrappedKeyringRequest\x1a<.com.latenighthack.social.login.v2.PutWrappedKeyringResponse\x12\x8e\x01\n" +
-	"\x11GetWrappedKeyring\x12;.com.latenighthack.social.login.v2.GetWrappedKeyringRequest\x1a<.com.latenighthack.social.login.v2.GetWrappedKeyringResponseB#\n" +
+	"\x11GetWrappedKeyring\x12;.com.latenighthack.social.login.v2.GetWrappedKeyringRequest\x1a<.com.latenighthack.social.login.v2.GetWrappedKeyringResponse\x12\x88\x01\n" +
+	"\x0fSetRecoveryCode\x129.com.latenighthack.social.login.v2.SetRecoveryCodeRequest\x1a:.com.latenighthack.social.login.v2.SetRecoveryCodeResponse\x12\x85\x01\n" +
+	"\x0fRecoverWithCode\x129.com.latenighthack.social.login.v2.RecoverWithCodeRequest\x1a7.com.latenighthack.social.login.v2.AuthenticateResponseB#\n" +
 	"!com.latenighthack.social.login.v2b\x06proto3"
 
 var (
@@ -3017,7 +3281,7 @@ func file_login_v2_login_service_proto_rawDescGZIP() []byte {
 }
 
 var file_login_v2_login_service_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_login_v2_login_service_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
+var file_login_v2_login_service_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_login_v2_login_service_proto_goTypes = []any{
 	(MethodKind)(0),                          // 0: com.latenighthack.social.login.v2.MethodKind
 	(LoginResult)(0),                         // 1: com.latenighthack.social.login.v2.LoginResult
@@ -3037,33 +3301,37 @@ var file_login_v2_login_service_proto_goTypes = []any{
 	(*RemoveMethodOperation)(nil),            // 15: com.latenighthack.social.login.v2.RemoveMethodOperation
 	(*PutWrappedKeyringOperation)(nil),       // 16: com.latenighthack.social.login.v2.PutWrappedKeyringOperation
 	(*GetWrappedKeyringOperation)(nil),       // 17: com.latenighthack.social.login.v2.GetWrappedKeyringOperation
-	(*RequestNonceRequest)(nil),              // 18: com.latenighthack.social.login.v2.RequestNonceRequest
-	(*RequestNonceResponse)(nil),             // 19: com.latenighthack.social.login.v2.RequestNonceResponse
-	(*AuthenticateSocialRequest)(nil),        // 20: com.latenighthack.social.login.v2.AuthenticateSocialRequest
-	(*StartPhoneCodeRequest)(nil),            // 21: com.latenighthack.social.login.v2.StartPhoneCodeRequest
-	(*StartPhoneCodeResponse)(nil),           // 22: com.latenighthack.social.login.v2.StartPhoneCodeResponse
-	(*VerifyPhoneCodeRequest)(nil),           // 23: com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
-	(*BeginPasskeyRegistrationRequest)(nil),  // 24: com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
-	(*BeginPasskeyRegistrationResponse)(nil), // 25: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
-	(*FinishPasskeyRegistrationRequest)(nil), // 26: com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
-	(*BeginPasskeyAssertionRequest)(nil),     // 27: com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
-	(*BeginPasskeyAssertionResponse)(nil),    // 28: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
-	(*FinishPasskeyAssertionRequest)(nil),    // 29: com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
-	(*AuthenticateResponse)(nil),             // 30: com.latenighthack.social.login.v2.AuthenticateResponse
-	(*CreateAccountRequest)(nil),             // 31: com.latenighthack.social.login.v2.CreateAccountRequest
-	(*CreateAccountResponse)(nil),            // 32: com.latenighthack.social.login.v2.CreateAccountResponse
-	(*BindRequest)(nil),                      // 33: com.latenighthack.social.login.v2.BindRequest
-	(*BindResponse)(nil),                     // 34: com.latenighthack.social.login.v2.BindResponse
-	(*ListMethodsRequest)(nil),               // 35: com.latenighthack.social.login.v2.ListMethodsRequest
-	(*ListMethodsResponse)(nil),              // 36: com.latenighthack.social.login.v2.ListMethodsResponse
-	(*RemoveMethodRequest)(nil),              // 37: com.latenighthack.social.login.v2.RemoveMethodRequest
-	(*RemoveMethodResponse)(nil),             // 38: com.latenighthack.social.login.v2.RemoveMethodResponse
-	(*PutWrappedKeyringRequest)(nil),         // 39: com.latenighthack.social.login.v2.PutWrappedKeyringRequest
-	(*PutWrappedKeyringResponse)(nil),        // 40: com.latenighthack.social.login.v2.PutWrappedKeyringResponse
-	(*GetWrappedKeyringRequest)(nil),         // 41: com.latenighthack.social.login.v2.GetWrappedKeyringRequest
-	(*GetWrappedKeyringResponse)(nil),        // 42: com.latenighthack.social.login.v2.GetWrappedKeyringResponse
-	(*Keyring_KeyringSecret)(nil),            // 43: com.latenighthack.social.login.v2.Keyring.KeyringSecret
-	(*v1.SignedContent)(nil),                 // 44: com.latenighthack.social.common.v1.SignedContent
+	(*SetRecoveryCodeOperation)(nil),         // 18: com.latenighthack.social.login.v2.SetRecoveryCodeOperation
+	(*RequestNonceRequest)(nil),              // 19: com.latenighthack.social.login.v2.RequestNonceRequest
+	(*RequestNonceResponse)(nil),             // 20: com.latenighthack.social.login.v2.RequestNonceResponse
+	(*AuthenticateSocialRequest)(nil),        // 21: com.latenighthack.social.login.v2.AuthenticateSocialRequest
+	(*StartPhoneCodeRequest)(nil),            // 22: com.latenighthack.social.login.v2.StartPhoneCodeRequest
+	(*StartPhoneCodeResponse)(nil),           // 23: com.latenighthack.social.login.v2.StartPhoneCodeResponse
+	(*VerifyPhoneCodeRequest)(nil),           // 24: com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
+	(*BeginPasskeyRegistrationRequest)(nil),  // 25: com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
+	(*BeginPasskeyRegistrationResponse)(nil), // 26: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
+	(*FinishPasskeyRegistrationRequest)(nil), // 27: com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
+	(*BeginPasskeyAssertionRequest)(nil),     // 28: com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
+	(*BeginPasskeyAssertionResponse)(nil),    // 29: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
+	(*FinishPasskeyAssertionRequest)(nil),    // 30: com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
+	(*AuthenticateResponse)(nil),             // 31: com.latenighthack.social.login.v2.AuthenticateResponse
+	(*CreateAccountRequest)(nil),             // 32: com.latenighthack.social.login.v2.CreateAccountRequest
+	(*CreateAccountResponse)(nil),            // 33: com.latenighthack.social.login.v2.CreateAccountResponse
+	(*BindRequest)(nil),                      // 34: com.latenighthack.social.login.v2.BindRequest
+	(*BindResponse)(nil),                     // 35: com.latenighthack.social.login.v2.BindResponse
+	(*ListMethodsRequest)(nil),               // 36: com.latenighthack.social.login.v2.ListMethodsRequest
+	(*ListMethodsResponse)(nil),              // 37: com.latenighthack.social.login.v2.ListMethodsResponse
+	(*RemoveMethodRequest)(nil),              // 38: com.latenighthack.social.login.v2.RemoveMethodRequest
+	(*RemoveMethodResponse)(nil),             // 39: com.latenighthack.social.login.v2.RemoveMethodResponse
+	(*PutWrappedKeyringRequest)(nil),         // 40: com.latenighthack.social.login.v2.PutWrappedKeyringRequest
+	(*PutWrappedKeyringResponse)(nil),        // 41: com.latenighthack.social.login.v2.PutWrappedKeyringResponse
+	(*GetWrappedKeyringRequest)(nil),         // 42: com.latenighthack.social.login.v2.GetWrappedKeyringRequest
+	(*GetWrappedKeyringResponse)(nil),        // 43: com.latenighthack.social.login.v2.GetWrappedKeyringResponse
+	(*SetRecoveryCodeRequest)(nil),           // 44: com.latenighthack.social.login.v2.SetRecoveryCodeRequest
+	(*SetRecoveryCodeResponse)(nil),          // 45: com.latenighthack.social.login.v2.SetRecoveryCodeResponse
+	(*RecoverWithCodeRequest)(nil),           // 46: com.latenighthack.social.login.v2.RecoverWithCodeRequest
+	(*Keyring_KeyringSecret)(nil),            // 47: com.latenighthack.social.login.v2.Keyring.KeyringSecret
+	(*v1.SignedContent)(nil),                 // 48: com.latenighthack.social.common.v1.SignedContent
 }
 var file_login_v2_login_service_proto_depIdxs = []int32{
 	3,  // 0: com.latenighthack.social.login.v2.RootWrapper.kind:type_name -> com.latenighthack.social.login.v2.UnlockKind
@@ -3071,77 +3339,86 @@ var file_login_v2_login_service_proto_depIdxs = []int32{
 	5,  // 2: com.latenighthack.social.login.v2.WrappedKeyring.wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
 	0,  // 3: com.latenighthack.social.login.v2.MethodInfo.kind:type_name -> com.latenighthack.social.login.v2.MethodKind
 	8,  // 4: com.latenighthack.social.login.v2.MethodInfo.passkey:type_name -> com.latenighthack.social.login.v2.PasskeyInfo
-	43, // 5: com.latenighthack.social.login.v2.Keyring.secrets:type_name -> com.latenighthack.social.login.v2.Keyring.KeyringSecret
+	47, // 5: com.latenighthack.social.login.v2.Keyring.secrets:type_name -> com.latenighthack.social.login.v2.Keyring.KeyringSecret
 	12, // 6: com.latenighthack.social.login.v2.AccountAuthorization.create_account:type_name -> com.latenighthack.social.login.v2.CreateAccountOperation
 	13, // 7: com.latenighthack.social.login.v2.AccountAuthorization.bind:type_name -> com.latenighthack.social.login.v2.BindOperation
 	14, // 8: com.latenighthack.social.login.v2.AccountAuthorization.list_methods:type_name -> com.latenighthack.social.login.v2.ListMethodsOperation
 	15, // 9: com.latenighthack.social.login.v2.AccountAuthorization.remove_method:type_name -> com.latenighthack.social.login.v2.RemoveMethodOperation
 	16, // 10: com.latenighthack.social.login.v2.AccountAuthorization.put_wrapped_keyring:type_name -> com.latenighthack.social.login.v2.PutWrappedKeyringOperation
 	17, // 11: com.latenighthack.social.login.v2.AccountAuthorization.get_wrapped_keyring:type_name -> com.latenighthack.social.login.v2.GetWrappedKeyringOperation
-	4,  // 12: com.latenighthack.social.login.v2.CreateAccountOperation.keyring:type_name -> com.latenighthack.social.login.v2.KeyringEnvelope
-	5,  // 13: com.latenighthack.social.login.v2.CreateAccountOperation.wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
-	5,  // 14: com.latenighthack.social.login.v2.BindOperation.wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
-	4,  // 15: com.latenighthack.social.login.v2.PutWrappedKeyringOperation.keyring:type_name -> com.latenighthack.social.login.v2.KeyringEnvelope
-	5,  // 16: com.latenighthack.social.login.v2.PutWrappedKeyringOperation.put_wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
-	2,  // 17: com.latenighthack.social.login.v2.RequestNonceRequest.purpose:type_name -> com.latenighthack.social.login.v2.NoncePurpose
-	1,  // 18: com.latenighthack.social.login.v2.RequestNonceResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	0,  // 19: com.latenighthack.social.login.v2.AuthenticateSocialRequest.kind:type_name -> com.latenighthack.social.login.v2.MethodKind
-	1,  // 20: com.latenighthack.social.login.v2.StartPhoneCodeResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	1,  // 21: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	1,  // 22: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	1,  // 23: com.latenighthack.social.login.v2.AuthenticateResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 24: com.latenighthack.social.login.v2.AuthenticateResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	6,  // 25: com.latenighthack.social.login.v2.AuthenticateResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
-	9,  // 26: com.latenighthack.social.login.v2.AuthenticateResponse.prefill:type_name -> com.latenighthack.social.login.v2.ProfilePrefill
-	44, // 27: com.latenighthack.social.login.v2.CreateAccountRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 28: com.latenighthack.social.login.v2.CreateAccountResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 29: com.latenighthack.social.login.v2.CreateAccountResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	44, // 30: com.latenighthack.social.login.v2.BindRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 31: com.latenighthack.social.login.v2.BindResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 32: com.latenighthack.social.login.v2.BindResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	44, // 33: com.latenighthack.social.login.v2.ListMethodsRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 34: com.latenighthack.social.login.v2.ListMethodsResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	7,  // 35: com.latenighthack.social.login.v2.ListMethodsResponse.methods:type_name -> com.latenighthack.social.login.v2.MethodInfo
-	44, // 36: com.latenighthack.social.login.v2.RemoveMethodRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 37: com.latenighthack.social.login.v2.RemoveMethodResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	44, // 38: com.latenighthack.social.login.v2.PutWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 39: com.latenighthack.social.login.v2.PutWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	44, // 40: com.latenighthack.social.login.v2.GetWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
-	1,  // 41: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
-	6,  // 42: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
-	18, // 43: com.latenighthack.social.login.v2.Login.RequestNonce:input_type -> com.latenighthack.social.login.v2.RequestNonceRequest
-	20, // 44: com.latenighthack.social.login.v2.Login.AuthenticateSocial:input_type -> com.latenighthack.social.login.v2.AuthenticateSocialRequest
-	21, // 45: com.latenighthack.social.login.v2.Login.StartPhoneCode:input_type -> com.latenighthack.social.login.v2.StartPhoneCodeRequest
-	23, // 46: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:input_type -> com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
-	24, // 47: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
-	26, // 48: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
-	27, // 49: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
-	29, // 50: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
-	31, // 51: com.latenighthack.social.login.v2.Login.CreateAccount:input_type -> com.latenighthack.social.login.v2.CreateAccountRequest
-	33, // 52: com.latenighthack.social.login.v2.Login.Bind:input_type -> com.latenighthack.social.login.v2.BindRequest
-	35, // 53: com.latenighthack.social.login.v2.Login.ListMethods:input_type -> com.latenighthack.social.login.v2.ListMethodsRequest
-	37, // 54: com.latenighthack.social.login.v2.Login.RemoveMethod:input_type -> com.latenighthack.social.login.v2.RemoveMethodRequest
-	39, // 55: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:input_type -> com.latenighthack.social.login.v2.PutWrappedKeyringRequest
-	41, // 56: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:input_type -> com.latenighthack.social.login.v2.GetWrappedKeyringRequest
-	19, // 57: com.latenighthack.social.login.v2.Login.RequestNonce:output_type -> com.latenighthack.social.login.v2.RequestNonceResponse
-	30, // 58: com.latenighthack.social.login.v2.Login.AuthenticateSocial:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	22, // 59: com.latenighthack.social.login.v2.Login.StartPhoneCode:output_type -> com.latenighthack.social.login.v2.StartPhoneCodeResponse
-	30, // 60: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	25, // 61: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
-	30, // 62: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	28, // 63: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
-	30, // 64: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
-	32, // 65: com.latenighthack.social.login.v2.Login.CreateAccount:output_type -> com.latenighthack.social.login.v2.CreateAccountResponse
-	34, // 66: com.latenighthack.social.login.v2.Login.Bind:output_type -> com.latenighthack.social.login.v2.BindResponse
-	36, // 67: com.latenighthack.social.login.v2.Login.ListMethods:output_type -> com.latenighthack.social.login.v2.ListMethodsResponse
-	38, // 68: com.latenighthack.social.login.v2.Login.RemoveMethod:output_type -> com.latenighthack.social.login.v2.RemoveMethodResponse
-	40, // 69: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:output_type -> com.latenighthack.social.login.v2.PutWrappedKeyringResponse
-	42, // 70: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:output_type -> com.latenighthack.social.login.v2.GetWrappedKeyringResponse
-	57, // [57:71] is the sub-list for method output_type
-	43, // [43:57] is the sub-list for method input_type
-	43, // [43:43] is the sub-list for extension type_name
-	43, // [43:43] is the sub-list for extension extendee
-	0,  // [0:43] is the sub-list for field type_name
+	18, // 12: com.latenighthack.social.login.v2.AccountAuthorization.set_recovery_code:type_name -> com.latenighthack.social.login.v2.SetRecoveryCodeOperation
+	4,  // 13: com.latenighthack.social.login.v2.CreateAccountOperation.keyring:type_name -> com.latenighthack.social.login.v2.KeyringEnvelope
+	5,  // 14: com.latenighthack.social.login.v2.CreateAccountOperation.wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
+	5,  // 15: com.latenighthack.social.login.v2.BindOperation.wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
+	4,  // 16: com.latenighthack.social.login.v2.PutWrappedKeyringOperation.keyring:type_name -> com.latenighthack.social.login.v2.KeyringEnvelope
+	5,  // 17: com.latenighthack.social.login.v2.PutWrappedKeyringOperation.put_wrappers:type_name -> com.latenighthack.social.login.v2.RootWrapper
+	5,  // 18: com.latenighthack.social.login.v2.SetRecoveryCodeOperation.wrapper:type_name -> com.latenighthack.social.login.v2.RootWrapper
+	2,  // 19: com.latenighthack.social.login.v2.RequestNonceRequest.purpose:type_name -> com.latenighthack.social.login.v2.NoncePurpose
+	1,  // 20: com.latenighthack.social.login.v2.RequestNonceResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	0,  // 21: com.latenighthack.social.login.v2.AuthenticateSocialRequest.kind:type_name -> com.latenighthack.social.login.v2.MethodKind
+	1,  // 22: com.latenighthack.social.login.v2.StartPhoneCodeResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	1,  // 23: com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	1,  // 24: com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	1,  // 25: com.latenighthack.social.login.v2.AuthenticateResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 26: com.latenighthack.social.login.v2.AuthenticateResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	6,  // 27: com.latenighthack.social.login.v2.AuthenticateResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
+	9,  // 28: com.latenighthack.social.login.v2.AuthenticateResponse.prefill:type_name -> com.latenighthack.social.login.v2.ProfilePrefill
+	48, // 29: com.latenighthack.social.login.v2.CreateAccountRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 30: com.latenighthack.social.login.v2.CreateAccountResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 31: com.latenighthack.social.login.v2.CreateAccountResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	48, // 32: com.latenighthack.social.login.v2.BindRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 33: com.latenighthack.social.login.v2.BindResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 34: com.latenighthack.social.login.v2.BindResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	48, // 35: com.latenighthack.social.login.v2.ListMethodsRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 36: com.latenighthack.social.login.v2.ListMethodsResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 37: com.latenighthack.social.login.v2.ListMethodsResponse.methods:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	48, // 38: com.latenighthack.social.login.v2.RemoveMethodRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 39: com.latenighthack.social.login.v2.RemoveMethodResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	48, // 40: com.latenighthack.social.login.v2.PutWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 41: com.latenighthack.social.login.v2.PutWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	48, // 42: com.latenighthack.social.login.v2.GetWrappedKeyringRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 43: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	6,  // 44: com.latenighthack.social.login.v2.GetWrappedKeyringResponse.keyring:type_name -> com.latenighthack.social.login.v2.WrappedKeyring
+	48, // 45: com.latenighthack.social.login.v2.SetRecoveryCodeRequest.authorization:type_name -> com.latenighthack.social.common.v1.SignedContent
+	1,  // 46: com.latenighthack.social.login.v2.SetRecoveryCodeResponse.result:type_name -> com.latenighthack.social.login.v2.LoginResult
+	7,  // 47: com.latenighthack.social.login.v2.SetRecoveryCodeResponse.method:type_name -> com.latenighthack.social.login.v2.MethodInfo
+	19, // 48: com.latenighthack.social.login.v2.Login.RequestNonce:input_type -> com.latenighthack.social.login.v2.RequestNonceRequest
+	21, // 49: com.latenighthack.social.login.v2.Login.AuthenticateSocial:input_type -> com.latenighthack.social.login.v2.AuthenticateSocialRequest
+	22, // 50: com.latenighthack.social.login.v2.Login.StartPhoneCode:input_type -> com.latenighthack.social.login.v2.StartPhoneCodeRequest
+	24, // 51: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:input_type -> com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
+	25, // 52: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationRequest
+	27, // 53: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:input_type -> com.latenighthack.social.login.v2.FinishPasskeyRegistrationRequest
+	28, // 54: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionRequest
+	30, // 55: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:input_type -> com.latenighthack.social.login.v2.FinishPasskeyAssertionRequest
+	32, // 56: com.latenighthack.social.login.v2.Login.CreateAccount:input_type -> com.latenighthack.social.login.v2.CreateAccountRequest
+	34, // 57: com.latenighthack.social.login.v2.Login.Bind:input_type -> com.latenighthack.social.login.v2.BindRequest
+	36, // 58: com.latenighthack.social.login.v2.Login.ListMethods:input_type -> com.latenighthack.social.login.v2.ListMethodsRequest
+	38, // 59: com.latenighthack.social.login.v2.Login.RemoveMethod:input_type -> com.latenighthack.social.login.v2.RemoveMethodRequest
+	40, // 60: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:input_type -> com.latenighthack.social.login.v2.PutWrappedKeyringRequest
+	42, // 61: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:input_type -> com.latenighthack.social.login.v2.GetWrappedKeyringRequest
+	44, // 62: com.latenighthack.social.login.v2.Login.SetRecoveryCode:input_type -> com.latenighthack.social.login.v2.SetRecoveryCodeRequest
+	46, // 63: com.latenighthack.social.login.v2.Login.RecoverWithCode:input_type -> com.latenighthack.social.login.v2.RecoverWithCodeRequest
+	20, // 64: com.latenighthack.social.login.v2.Login.RequestNonce:output_type -> com.latenighthack.social.login.v2.RequestNonceResponse
+	31, // 65: com.latenighthack.social.login.v2.Login.AuthenticateSocial:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	23, // 66: com.latenighthack.social.login.v2.Login.StartPhoneCode:output_type -> com.latenighthack.social.login.v2.StartPhoneCodeResponse
+	31, // 67: com.latenighthack.social.login.v2.Login.VerifyPhoneCode:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	26, // 68: com.latenighthack.social.login.v2.Login.BeginPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.BeginPasskeyRegistrationResponse
+	31, // 69: com.latenighthack.social.login.v2.Login.FinishPasskeyRegistration:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	29, // 70: com.latenighthack.social.login.v2.Login.BeginPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.BeginPasskeyAssertionResponse
+	31, // 71: com.latenighthack.social.login.v2.Login.FinishPasskeyAssertion:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	33, // 72: com.latenighthack.social.login.v2.Login.CreateAccount:output_type -> com.latenighthack.social.login.v2.CreateAccountResponse
+	35, // 73: com.latenighthack.social.login.v2.Login.Bind:output_type -> com.latenighthack.social.login.v2.BindResponse
+	37, // 74: com.latenighthack.social.login.v2.Login.ListMethods:output_type -> com.latenighthack.social.login.v2.ListMethodsResponse
+	39, // 75: com.latenighthack.social.login.v2.Login.RemoveMethod:output_type -> com.latenighthack.social.login.v2.RemoveMethodResponse
+	41, // 76: com.latenighthack.social.login.v2.Login.PutWrappedKeyring:output_type -> com.latenighthack.social.login.v2.PutWrappedKeyringResponse
+	43, // 77: com.latenighthack.social.login.v2.Login.GetWrappedKeyring:output_type -> com.latenighthack.social.login.v2.GetWrappedKeyringResponse
+	45, // 78: com.latenighthack.social.login.v2.Login.SetRecoveryCode:output_type -> com.latenighthack.social.login.v2.SetRecoveryCodeResponse
+	31, // 79: com.latenighthack.social.login.v2.Login.RecoverWithCode:output_type -> com.latenighthack.social.login.v2.AuthenticateResponse
+	64, // [64:80] is the sub-list for method output_type
+	48, // [48:64] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	48, // [48:48] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_login_v2_login_service_proto_init() }
@@ -3156,6 +3433,7 @@ func file_login_v2_login_service_proto_init() {
 		(*AccountAuthorization_RemoveMethod)(nil),
 		(*AccountAuthorization_PutWrappedKeyring)(nil),
 		(*AccountAuthorization_GetWrappedKeyring)(nil),
+		(*AccountAuthorization_SetRecoveryCode)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -3163,7 +3441,7 @@ func file_login_v2_login_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_login_v2_login_service_proto_rawDesc), len(file_login_v2_login_service_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   40,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

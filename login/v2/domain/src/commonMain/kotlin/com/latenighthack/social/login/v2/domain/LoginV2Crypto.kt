@@ -66,6 +66,92 @@ internal suspend fun passkeyPrfKek(
     pae(utf8("social/login/v2/kek/passkey-prf"), accountId, credentialId, unlockId, i64(rootGeneration.toLong())),
 )
 
+/** The recovery code's secret (§2.3): 16 random bytes, 128 bits. */
+internal const val RECOVERY_SECRET_SIZE = 16
+
+/** The id the server finds the recovery code's account by. Independent of [recoveryCodeKek] (another HKDF label). */
+internal suspend fun recoveryLookupId(secret: ByteArray): ByteArray =
+    HKDF.SHA256.derive(secret, ByteArray(0), pae(utf8("social/login/v2/recovery-code/lookup-id")), KEY_SIZE)
+
+internal suspend fun recoveryCodeKek(secret: ByteArray, accountId: ByteArray, unlockId: ByteArray, rootGeneration: Int): AESSymmetricKey =
+    hkdf(secret, ByteArray(0), pae(utf8("social/login/v2/kek/recovery-code"), accountId, unlockId, i64(rootGeneration.toLong())))
+
+/** Crockford base32: no I, L, O or U, so the code survives being read aloud and retyped. */
+private const val CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+private const val SECRET_SYMBOLS = 26
+private const val CHECKSUM_BITS = 10
+private const val CODE_GROUP = 4
+
+/**
+ * The code the user writes down: the secret as 26 base32 symbols (its last two bits zero), then a
+ * 10-bit checksum as two more, in seven groups of four, e.g. `7K3M-…-Q2`. The checksum catches a
+ * mistyped code locally (all but 1 in 1024) before any request is made.
+ */
+internal suspend fun encodeRecoveryCode(secret: ByteArray): String {
+    require(secret.size == RECOVERY_SECRET_SIZE) { "a recovery secret is $RECOVERY_SECRET_SIZE bytes" }
+    val checksum = recoveryChecksum(secret)
+    val symbols = base32(secret) + CROCKFORD[checksum shr 5] + CROCKFORD[checksum and 31]
+    return symbols.chunked(CODE_GROUP).joinToString("-")
+}
+
+/**
+ * The secret in a typed recovery code, or null if it is malformed or its checksum fails. Case,
+ * hyphens and spaces are ignored, and O, I and L are read as 0, 1 and 1.
+ */
+internal suspend fun decodeRecoveryCode(code: String): ByteArray? {
+    val values = ArrayList<Int>(SECRET_SYMBOLS + 2)
+    for (char in code) {
+        if (char == '-' || char.isWhitespace()) continue
+        val symbol = when (val upper = char.uppercaseChar()) {
+            'O' -> '0'
+            'I', 'L' -> '1'
+            else -> upper
+        }
+        values += CROCKFORD.indexOf(symbol).takeIf { it >= 0 } ?: return null
+    }
+    if (values.size != SECRET_SYMBOLS + 2) return null
+    val secret = ByteArray(RECOVERY_SECRET_SIZE)
+    var buffer = 0
+    var bits = 0
+    var index = 0
+    for (value in values.subList(0, SECRET_SYMBOLS)) {
+        buffer = (buffer shl 5) or value
+        bits += 5
+        if (bits >= 8) {
+            bits -= 8
+            secret[index++] = (buffer shr bits).toByte()
+        }
+        buffer = buffer and ((1 shl bits) - 1)
+    }
+    val checksum = (values[SECRET_SYMBOLS] shl 5) or values[SECRET_SYMBOLS + 1]
+    if (buffer != 0 || checksum != recoveryChecksum(secret)) {
+        secret.fill(0)
+        return null
+    }
+    return secret
+}
+
+/** The top 10 bits of SHA-256(PAE("social/login/v2/recovery-code/checksum", secret)). */
+private suspend fun recoveryChecksum(secret: ByteArray): Int {
+    val digest = SHA256.digest(pae(utf8("social/login/v2/recovery-code/checksum"), secret))
+    return ((digest[0].toInt() and 0xff) shl 2) or ((digest[1].toInt() and 0xff) ushr (16 - CHECKSUM_BITS))
+}
+
+private fun base32(bytes: ByteArray): String = buildString {
+    var buffer = 0
+    var bits = 0
+    for (byte in bytes) {
+        buffer = (buffer shl 8) or (byte.toInt() and 0xff)
+        bits += 8
+        while (bits >= 5) {
+            bits -= 5
+            append(CROCKFORD[(buffer shr bits) and 31])
+        }
+        buffer = buffer and ((1 shl bits) - 1)
+    }
+    if (bits > 0) append(CROCKFORD[(buffer shl (5 - bits)) and 31])
+}
+
 internal fun wrapperAad(accountId: ByteArray, unlockId: ByteArray, kind: UnlockKind, rootGeneration: Int): ByteArray =
     pae(
         utf8("social/login/v2/root-wrapper"), accountId, unlockId, i64(kind.value.toLong()),

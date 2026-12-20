@@ -49,6 +49,12 @@ const (
 	maxTicket         = 64
 	maxCeremonyID     = 64
 	maxPhoneCode      = 16
+	lookupIDSize      = 32
+
+	// recoveryAttempts caps RecoverWithCode per lookup id per rate window, counted whether or not
+	// the lookup id is bound, so the limit reveals nothing. The global budget caps all callers.
+	recoveryAttempts = 5
+	recoveryLabel    = "Recovery code"
 
 	// gcGrace keeps expired rows readable for a minute (so a slightly late request still gets
 	// EXPIRED rather than INVALID) before the one-shot cleanup removes them.
@@ -206,6 +212,9 @@ func sha(b []byte) []byte {
 var globalBucket = []byte("global")
 
 func accountBucket(accountID []byte) []byte { return append([]byte("account:"), sha(accountID)...) }
+
+// recoveryBucket keys a lookup id's attempts by its keyed identifier, never the raw lookup id.
+func recoveryBucket(subject []byte) []byte { return append([]byte("recovery:"), subject...) }
 
 // allow counts one request in bucket's fixed one-minute window and reports whether it is within
 // limit. The counter row is upserted atomically, so replicas share it.

@@ -60,6 +60,18 @@ var crossStorage = []struct {
 	{"RateLimits", TestRateLimits},
 	{"IdleAfterFlows", TestIdleAfterFlows},
 	{"IdentifiersNotStoredInPlaintext", TestIdentifiersNotStoredInPlaintext},
+	{"RecoveryCodeFlow", TestRecoveryCodeFlow},
+	{"RecoveryCodeWrongCode", TestRecoveryCodeWrongCode},
+	{"RecoveryCodeRegenerateAndRemove", TestRecoveryCodeRegenerateAndRemove},
+	{"RecoveryCodeLastRoute", TestRecoveryCodeLastRoute},
+	{"RecoveryCodeValidation", TestRecoveryCodeValidation},
+	{"RecoveryCodeOnePerAccountConstraint", TestRecoveryCodeOnePerAccountConstraint},
+	{"RecoveryCodeRootRotation", TestRecoveryCodeRootRotation},
+	{"RecoveryCodeRateLimits", TestRecoveryCodeRateLimits},
+	{"RecoveryCodeConcurrentRecoveries", TestRecoveryCodeConcurrentRecoveries},
+	{"RecoveryCodeRegenerateRace", TestRecoveryCodeRegenerateRace},
+	{"RecoveryCodeConcurrentSets", TestRecoveryCodeConcurrentSets},
+	{"RecoveryCodeRemoveRace", TestRecoveryCodeRemoveRace},
 }
 
 func runOn(t *testing.T, s func(*testing.T, *lockers.Config)) {

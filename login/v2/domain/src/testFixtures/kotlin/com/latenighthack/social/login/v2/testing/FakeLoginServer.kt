@@ -34,11 +34,14 @@ import com.latenighthack.social.login.v2.NoncePurpose
 import com.latenighthack.social.login.v2.PasskeyInfo
 import com.latenighthack.social.login.v2.PutWrappedKeyringRequest
 import com.latenighthack.social.login.v2.PutWrappedKeyringResponse
+import com.latenighthack.social.login.v2.RecoverWithCodeRequest
 import com.latenighthack.social.login.v2.RemoveMethodRequest
 import com.latenighthack.social.login.v2.RemoveMethodResponse
 import com.latenighthack.social.login.v2.RequestNonceRequest
 import com.latenighthack.social.login.v2.RequestNonceResponse
 import com.latenighthack.social.login.v2.RootWrapper
+import com.latenighthack.social.login.v2.SetRecoveryCodeRequest
+import com.latenighthack.social.login.v2.SetRecoveryCodeResponse
 import com.latenighthack.social.login.v2.StartPhoneCodeRequest
 import com.latenighthack.social.login.v2.StartPhoneCodeResponse
 import com.latenighthack.social.login.v2.UnlockKind
@@ -55,7 +58,8 @@ private typealias R = LoginResult
  * An in-memory login.v2 server following docs/go/login-v2.md closely enough to drive the client:
  * nonces, tickets, label-7 authorizations (verified with the real signature check), CAS keyring
  * writes, wrapper validation, last-route protection and the phone move. A social id token is its
- * subject, the phone code is [PHONE_CODE], and a passkey is identified by the `id` in its JSON.
+ * subject, the phone code is [PHONE_CODE], a passkey is identified by the `id` in its JSON, and a
+ * recovery code by its lookup id (one per account; replacing it drops the old one).
  * Every request is kept in [requests] so tests can check what the client sent.
  */
 class FakeLoginServer(val audience: String = "login.v2:test") : LoginService {
@@ -202,6 +206,7 @@ class FakeLoginServer(val audience: String = "login.v2:test") : LoginService {
             keyringRevision = account.envelope.revision,
             platformSecretWrappers = current.count { it.kind == UnlockKind.UNLOCK_KIND_PLATFORM_SECRET },
             passkeyPrfWrappers = current.count { it.kind == UnlockKind.UNLOCK_KIND_PASSKEY_PRF },
+            recoveryCodeWrappers = current.count { it.kind == UnlockKind.UNLOCK_KIND_RECOVERY_CODE },
         )
     }
 
@@ -233,9 +238,8 @@ class FakeLoginServer(val audience: String = "login.v2:test") : LoginService {
         if (keyring != null && (keyring.revision != operation.expectedRevision + 1 || keyring.rootGeneration != account.envelope.rootGeneration)) {
             return PutWrappedKeyringResponse(result = R.LOGIN_RESULT_INVALID)
         }
-        val passkeys = methods.filter { it.accountId == authorization.accountId.hex() && it.kind == MethodKind.METHOD_KIND_PASSKEY }
-            .map { it.info.methodId.hex() }.toSet()
-        if (!validWrappers(operation.putWrappers, account.envelope.rootGeneration, passkeys)) return PutWrappedKeyringResponse(result = R.LOGIN_RESULT_INVALID)
+        val owned = methods.filter { it.accountId == authorization.accountId.hex() }.map { it.info.methodId.hex() }.toSet()
+        if (!validWrappers(operation.putWrappers, account.envelope.rootGeneration, owned)) return PutWrappedKeyringResponse(result = R.LOGIN_RESULT_INVALID)
         val before = account.wrappers.size
         val wrappers = LinkedHashMap(account.wrappers)
         operation.deleteUnlockIds.forEach { wrappers.remove(it.hex()) }
@@ -254,6 +258,38 @@ class FakeLoginServer(val audience: String = "login.v2:test") : LoginService {
         val accountId = authorization.accountId.hex()
         accounts[accountId] ?: return GetWrappedKeyringResponse(result = R.LOGIN_RESULT_UNKNOWN_ACCOUNT)
         return GetWrappedKeyringResponse(result = R.LOGIN_RESULT_OK, keyring = wrapped(accountId))
+    }
+
+    override suspend fun setRecoveryCode(request: SetRecoveryCodeRequest): SetRecoveryCodeResponse {
+        requests += request
+        val authorization = signed(request.authorization) ?: return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_UNAUTHORIZED)
+        val operation = authorization.operation?.getSetRecoveryCode() ?: return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_INVALID)
+        val accountId = authorization.accountId.hex()
+        val account = accounts[accountId] ?: return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_UNKNOWN_ACCOUNT)
+        val wrapper = operation.wrapper
+        val recoveryWrapper = wrapper != null && wrapper.kind == UnlockKind.UNLOCK_KIND_RECOVERY_CODE &&
+            validWrappers(listOf(wrapper), account.envelope.rootGeneration, setOf(wrapper.unlockId.hex()))
+        if (operation.lookupId.size != 32 || !recoveryWrapper) return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_INVALID)
+        if (operation.expectedRevision != account.envelope.revision) return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_REVISION_CONFLICT)
+        if (ownerOf(MethodKind.METHOD_KIND_RECOVERY_CODE, operation.lookupId.hex()).let { it != null && it != accountId }) {
+            return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_INVALID)
+        }
+        methods.filter { it.accountId == accountId && it.kind == MethodKind.METHOD_KIND_RECOVERY_CODE }.forEach {
+            methods.remove(it)
+            account.wrappers.remove(it.info.methodId.hex())
+        }
+        val method = Method(MethodInfo(methodId = wrapper.unlockId, kind = MethodKind.METHOD_KIND_RECOVERY_CODE, label = "Recovery code"), accountId,
+            MethodKind.METHOD_KIND_RECOVERY_CODE, operation.lookupId.hex())
+        methods += method
+        account.wrappers[wrapper.unlockId.hex()] = wrapper
+        return SetRecoveryCodeResponse(result = R.LOGIN_RESULT_OK, method = info(method))
+    }
+
+    override suspend fun recoverWithCode(request: RecoverWithCodeRequest): AuthenticateResponse {
+        requests += request
+        val bound = methods.firstOrNull { it.kind == MethodKind.METHOD_KIND_RECOVERY_CODE && it.subject == request.lookupId.hex() }
+            ?: return AuthenticateResponse(result = R.LOGIN_RESULT_INVALID)
+        return AuthenticateResponse(result = R.LOGIN_RESULT_OK, method = info(bound), keyring = wrapped(bound.accountId))
     }
 
     private suspend fun proven(kind: MethodKind, subject: String, label: String, credentialId: ByteArray? = null): AuthenticateResponse {
@@ -294,11 +330,12 @@ class FakeLoginServer(val audience: String = "login.v2:test") : LoginService {
         return method.info.copy(passkey = passkey.copy(hasUnlock = hasUnlock))
     }
 
-    private fun validWrappers(wrappers: List<RootWrapper>, generation: Int, passkeyIds: Set<String>): Boolean = wrappers.all {
+    /** [ownedIds]: method ids a PASSKEY_PRF or RECOVERY_CODE wrapper may name (the kinds are not cross-checked here). */
+    private fun validWrappers(wrappers: List<RootWrapper>, generation: Int, ownedIds: Set<String>): Boolean = wrappers.all {
         it.unlockId.size == 16 && it.rootGeneration == generation && it.formatVersion == 1 && it.ciphertext.size == 60 &&
             when (it.kind) {
                 UnlockKind.UNLOCK_KIND_PLATFORM_SECRET -> it.kekHint.size <= 32
-                UnlockKind.UNLOCK_KIND_PASSKEY_PRF -> it.kekHint.isEmpty() && it.unlockId.hex() in passkeyIds
+                UnlockKind.UNLOCK_KIND_PASSKEY_PRF, UnlockKind.UNLOCK_KIND_RECOVERY_CODE -> it.kekHint.isEmpty() && it.unlockId.hex() in ownedIds
                 else -> false
             }
     }

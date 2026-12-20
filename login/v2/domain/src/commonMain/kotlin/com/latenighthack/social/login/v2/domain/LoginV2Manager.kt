@@ -11,12 +11,13 @@ import com.latenighthack.social.runtime.DomainLifecycle
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Non-custodial login (login.v2, docs/go/login-v2.md). Proving a method (Apple, Google, phone or a
- * passkey) returns only ciphertext: the account's single encrypted keyring and the wrappers of its
- * random client root. This manager unwraps the root locally (with a platform secret from OS storage
- * or a passkey PRF output), opens the keyring, and keeps it on the device so a returning device never
- * needs login again. It creates accounts (new root, keyring, first method), binds further methods to
- * the same keyring, lists and removes methods, and reads and writes the keyring by compare-and-swap.
+ * Non-custodial login (login.v2, docs/go/login-v2.md). Proving a method (Apple, Google, phone, a
+ * passkey or a recovery code) returns only ciphertext: the account's single encrypted keyring and the
+ * wrappers of its random client root. This manager unwraps the root locally (with a platform secret
+ * from OS storage, a passkey PRF output or the user's recovery code), opens the keyring, and keeps it
+ * on the device so a returning device never needs login again. It creates accounts (new root,
+ * keyring, first method), binds further methods to the same keyring, creates and removes the
+ * recovery code, lists and removes methods, and reads and writes the keyring by compare-and-swap.
  *
  * Lifecycle: [prepare] loads this device's enrolled account and unlocks it from local storage.
  * Login runs no background work, so [start] and [stop] only satisfy [DomainLifecycle]; every
@@ -44,6 +45,13 @@ interface LoginV2Manager : DomainLifecycle {
     suspend fun assertPasskey(): Authentication
 
     /**
+     * Recover with the user's recovery code alone (no other method, nothing on this device). A
+     * mistyped code fails locally; a wrong, replaced or removed one fails as
+     * [LoginResult.LOGIN_RESULT_INVALID]. On success, [adopt] it (or sign in) and bind new methods.
+     */
+    suspend fun recoverWithCode(code: String): Authentication
+
+    /**
      * Make an unlocked account this device's login account and persist it (root in device-only OS
      * storage, keyring ciphertext in the key-value store). Throws if another account is enrolled
      * here; [forget] it first (see the sign-in use case, which also switches the account).
@@ -61,6 +69,19 @@ interface LoginV2Manager : DomainLifecycle {
     suspend fun bind(ticket: BindTicket): Enrollment
 
     suspend fun listMethods(): ListMethodsResponse
+
+    /**
+     * Create this unlocked account's recovery code, or replace it: the previous code stops working
+     * when the new one is stored. The code is returned once, to be shown to the user, and is never
+     * stored on the device.
+     */
+    suspend fun createRecoveryCode(): RecoveryCodeResult
+
+    /**
+     * Remove the recovery code (as [removeMethod]: refused if it is the last method, or the last route
+     * that unwraps the root on this device). [LoginResult.LOGIN_RESULT_NOT_FOUND] when there is none.
+     */
+    suspend fun removeRecoveryCode(): LoginResult
 
     /**
      * Remove a method. A passkey that holds an unlock route is removed only if another route still
@@ -87,8 +108,11 @@ interface LoginV2Manager : DomainLifecycle {
         /** An account is enrolled but no route unwraps its root here; its ciphertext is kept. */
         class Locked(val accountId: ByteArray) : State
 
-        /** The keyring is open. [keyring] holds the account private key: never log or send it. */
-        class Unlocked(val accountId: ByteArray, val revision: Long, val keyring: Keyring) : State {
+        /**
+         * The keyring is open. [keyring] holds the account private key: never log or send it.
+         * [hasRecoveryCode] is whether a recovery code unwraps the current root.
+         */
+        class Unlocked(val accountId: ByteArray, val revision: Long, val keyring: Keyring, val hasRecoveryCode: Boolean = false) : State {
             override fun toString(): String = "Unlocked(revision=$revision)"
         }
     }
@@ -154,6 +178,18 @@ interface LoginV2Manager : DomainLifecycle {
         class Enrolled(val method: MethodInfo, val passkeyUnlock: Boolean?, val moved: Boolean) : Enrollment
 
         class Failed(val result: LoginResult) : Enrollment
+    }
+
+    /** The outcome of [createRecoveryCode]. */
+    sealed interface RecoveryCodeResult {
+        /** Show [code] to the user now: it is not kept anywhere and cannot be shown again. */
+        class Created(val code: String, val method: MethodInfo) : RecoveryCodeResult {
+            override fun toString(): String = "Created"
+        }
+
+        class Failed(val result: LoginResult) : RecoveryCodeResult {
+            override fun toString(): String = "Failed($result)"
+        }
     }
 
     sealed interface KeyringResult {

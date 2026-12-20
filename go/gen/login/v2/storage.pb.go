@@ -151,8 +151,9 @@ type MethodRecord struct {
 	AccountId []byte     `protobuf:"bytes,2,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
 	Kind      MethodKind `protobuf:"varint,3,opt,name=kind,proto3,enum=com.latenighthack.social.login.v2.MethodKind" json:"kind,omitempty"`
 	// The keyed identifier HMAC-SHA256(identifier key, PAE("social/login/v2/subject", i64(kind), id))
-	// where id is the verified `sub` (APPLE / GOOGLE), the E.164 number (PHONE) or the credential raw
-	// id (PASSKEY). The plaintext identifier is never stored. Never returned, never logged.
+	// where id is the verified `sub` (APPLE / GOOGLE), the E.164 number (PHONE), the credential raw
+	// id (PASSKEY) or the recovery code's lookup id (RECOVERY_CODE). The plaintext identifier is never
+	// stored. Never returned, never logged.
 	Subject []byte `protobuf:"bytes,4,opt,name=subject,proto3" json:"subject,omitempty"`
 	// MethodInfo.label (already redacted).
 	Label            string `protobuf:"bytes,5,opt,name=label,proto3" json:"label,omitempty"`
@@ -372,8 +373,9 @@ func (x *PasskeyCredentialRecord) GetTransports() []string {
 	return nil
 }
 
-// One root wrapper. Unique on (account_id, unlock_id). A PASSKEY_PRF wrapper's unlock_id equals its
-// method_id, which makes it one wrapper per credential, and it is deleted with that method.
+// One root wrapper. Unique on (account_id, unlock_id). A PASSKEY_PRF or RECOVERY_CODE wrapper's
+// unlock_id equals its method_id, which makes it one wrapper per credential or code, and it is
+// deleted with that method.
 type WrapperRecord struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	AccountId       []byte                 `protobuf:"bytes,1,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
