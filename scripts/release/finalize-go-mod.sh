@@ -23,10 +23,13 @@ done
 
 cd "$(dirname "$0")/../../go"
 
-# Drop both local replaces. -dropreplace is a no-op if the line is already gone.
+# Drop both local replaces (a no-op if the line is already gone) and pin the released versions
+# in the same edit: the replaced require is a v0.0.0 placeholder, which `go get` cannot resolve.
 go mod edit \
   -dropreplace=github.com/latenighthack/lockers/go \
-  -dropreplace=github.com/latenighthack/ktbuf/go
+  -dropreplace=github.com/latenighthack/ktbuf/go \
+  -require="github.com/latenighthack/lockers/go@${lockers}" \
+  -require="github.com/latenighthack/ktbuf/go@${ktbuf}"
 
 # GOFLAGS=-mod=mod lets `go get` rewrite go.mod/go.sum even if the environment sets -mod=readonly;
 # GOWORK=off and GOFLAGS must not point at a go.work that re-introduces local paths.
