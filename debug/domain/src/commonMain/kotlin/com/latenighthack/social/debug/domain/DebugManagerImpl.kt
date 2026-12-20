@@ -2,7 +2,7 @@ package com.latenighthack.social.debug.domain
 
 import com.latenighthack.social.observability.*
 
-import com.latenighthack.ktbuf.bytes.toBase64String
+import com.latenighthack.ktbuf.bytes.toBase64UrlString
 import com.latenighthack.lockers.common.v1.LockerId
 import com.latenighthack.lockers.common.v1.LockerKeyspace
 import com.latenighthack.lockers.common.v1.RoomId
@@ -75,11 +75,11 @@ class DebugManagerImpl(
             REDACTED
         } else {
             codec?.let { runCatching { it.decode(payload) }.getOrNull() }
-                ?: mapOf("raw" to payload.toBase64String())
+                ?: mapOf("raw" to payload.toBase64UrlString())
         }
         return mapOf(
-            "room" to roomId.rawValue.toBase64String(),
-            "key" to lockerId.rawValue.toBase64String(),
+            "room" to roomId.rawValue.toBase64UrlString(),
+            "key" to lockerId.rawValue.toBase64UrlString(),
             "value" to value,
         )
     }
