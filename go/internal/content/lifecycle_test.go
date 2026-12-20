@@ -8,6 +8,7 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -802,8 +803,11 @@ func TestCapabilitiesAreNeverLogged(t *testing.T) {
 		for _, h := range r.Upload.Headers {
 			secrets = append(secrets, h.Value)
 		}
+		secret := e.secrets[r.AssetId]
+		secrets = append(secrets, string(secret), hex.EncodeToString(secret), base64.StdEncoding.EncodeToString(secret))
 		e.upload(r, png)
 		e.upload(r, []byte("tamper")) // exercise error paths too
+		e.finalizeWith(r.AssetId, "missing", nil, secret)
 		e.finalize(r.AssetId, nil)
 		c := e.create("")
 		secrets = append(secrets, c.UploadUrl, c.UploadUrl[strings.Index(c.UploadUrl, "?")+1:])
