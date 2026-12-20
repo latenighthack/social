@@ -376,13 +376,8 @@ class RemoteContentUploaderImpl(
             throw e
         } catch (_: IllegalArgumentException) {
             recordFailure(pending, UploadFailure.INVALID_CONTENT)
-        } catch (failure: io.ktor.client.plugins.ClientRequestException) {
-            val permanent = when (failure.response.status.value) {
-                401, 403 -> UploadFailure.AUTHORIZATION_REJECTED
-                408, 429 -> null
-                else -> UploadFailure.PERMANENT_REJECTION
-            }
-            recordFailure(pending, permanent)
+        } catch (failure: TransferRejectedException) {
+            recordFailure(pending, permanentFailure(failure.status, 408, 429))
         } catch (_: Exception) {
             recordFailure(pending, null)
         }
@@ -412,8 +407,8 @@ class RemoteContentUploaderImpl(
                     if (!row.uploaded) {
                         try {
                             client.putAsset(capability, row.bytes)
-                        } catch (conflict: io.ktor.client.plugins.ClientRequestException) {
-                            if (conflict.response.status.value != 409) throw conflict
+                        } catch (conflict: TransferRejectedException) {
+                            if (conflict.status != 409) throw conflict
                         }
                         session?.requireOperationOwner()
                         row = row.copy(uploaded = true)
@@ -440,17 +435,20 @@ class RemoteContentUploaderImpl(
                 }
             } catch (_: IllegalArgumentException) {
                 recordAssetFailure(row, UploadFailure.INVALID_CONTENT)
-            } catch (failure: io.ktor.client.plugins.ClientRequestException) {
-                val permanent = when (failure.response.status.value) {
-                    401, 403 -> UploadFailure.AUTHORIZATION_REJECTED
-                    400, 408, 429 -> null // 400: a short or interrupted body; nothing was staged
-                    else -> UploadFailure.PERMANENT_REJECTION
-                }
-                recordAssetFailure(row, permanent)
+            } catch (failure: TransferRejectedException) {
+                // 400 joins the retryable statuses: a short or interrupted body; nothing was staged.
+                recordAssetFailure(row, permanentFailure(failure.status, 400, 408, 429))
             } catch (_: Exception) {
                 recordAssetFailure(row, null)
             }
         }
+    }
+
+    /** The permanent failure for a refused transfer, or null when it is worth retrying. */
+    private fun permanentFailure(status: Int, vararg retryable: Int): UploadFailure? = when {
+        status == 401 || status == 403 -> UploadFailure.AUTHORIZATION_REJECTED
+        status in retryable || status !in 400..499 -> null
+        else -> UploadFailure.PERMANENT_REJECTION
     }
 
     private suspend fun recordAssetFailure(pending: PendingAssetUpload, permanent: UploadFailure?) {

@@ -74,6 +74,8 @@ internal class Session(
     val envelope: KeyringEnvelope get() = checkNotNull(wrapped.keyring)
     val revision: Long get() = envelope.revision
     val rootGeneration: Int get() = envelope.rootGeneration
+
+    override fun toString(): String = "Session(revision=$revision)"
 }
 
 /**

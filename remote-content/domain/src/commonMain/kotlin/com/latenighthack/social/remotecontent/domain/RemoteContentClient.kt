@@ -18,6 +18,7 @@ import com.latenighthack.social.remotecontent.v1.ReserveAssetResponse
 import com.latenighthack.social.remotecontent.v1.ResolveAssetRequest
 import com.latenighthack.social.remotecontent.v1.ResolveAssetResponse
 import com.latenighthack.social.remotecontent.v1.UploadCapability
+import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
@@ -42,6 +43,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+
+/**
+ * An HTTP transfer was answered with a non-success [status]. Ktor's own response exceptions put the
+ * request URL in their message, and these URLs are capabilities (upload tokens, presigned and signed
+ * links), so the client throws this instead and the URL never reaches a log or an error text. Like
+ * Ktor's, it is an [IllegalStateException].
+ */
+class TransferRejectedException(val status: Int) : IllegalStateException("transfer rejected: HTTP $status")
 
 /** A created content handle: its id and the URLs its bytes are uploaded to / served from. */
 class CreatedContent(
@@ -130,7 +139,7 @@ class RemoteContentClientImpl(
         }) }
     override suspend fun upload(uploadUrl: String, bytes: ByteArray): Unit = socialTelemetry.measure("remote_content", "upload") { observer.measure("content_upload", bytes.size.toLong()) { (run observedOperation@ {
         require(bytes.size <= MAX_TRANSFER_BYTES) { "upload exceeds 16 MiB" }
-        withTimeout(30_000) { transfers.withPermit {
+        withTimeout(30_000) { transfers.withPermit { withoutUrlInFailure {
         httpClient.put(uploadUrl) {
             expectSuccess = true
             setBody(bytes)
@@ -138,14 +147,14 @@ class RemoteContentClientImpl(
                 uploads.update { (it + (uploadUrl to TransferProgress(sent, total ?: bytes.size.toLong()))).entries.toList().takeLast(256).associate { it.toPair() } }
             }
         }
-        } }
+        } } }
 
         }) } }
     override suspend fun download(downloadUrl: String): DownloadedContent = socialTelemetry.measure("remote_content", "download") { observer.measure("content_download") { (run observedOperation@ {
         val started = kotlin.time.TimeSource.Monotonic.markNow()
         var firstByte = false
         return@observedOperation withTimeout(30_000) {
-        transfers.withPermit {
+        transfers.withPermit { withoutUrlInFailure {
             httpClient.prepareGet(downloadUrl) {
                 expectSuccess = true
                 onDownload { received, total ->
@@ -160,7 +169,7 @@ class RemoteContentClientImpl(
                 require(bytes.size <= MAX_TRANSFER_BYTES) { "download exceeds 16 MiB" }
                 DownloadedContent(bytes, response.contentType()?.toString())
             }
-        }
+        } }
     }
 
 
@@ -186,7 +195,7 @@ class RemoteContentClientImpl(
     override suspend fun putAsset(upload: UploadCapability, bytes: ByteArray): Unit =
         socialTelemetry.measure("remote_content", "putAsset") { observer.measure("content_upload", bytes.size.toLong()) {
             require(bytes.size <= MAX_TRANSFER_BYTES) { "upload exceeds 16 MiB" }
-            withTimeout(30_000) { transfers.withPermit {
+            withTimeout(30_000) { transfers.withPermit { withoutUrlInFailure {
                 httpClient.request(upload.url) {
                     method = HttpMethod.parse(upload.method.ifEmpty { "PUT" })
                     expectSuccess = true
@@ -198,7 +207,7 @@ class RemoteContentClientImpl(
                         uploads.update { (it + (upload.url to TransferProgress(sent, total ?: bytes.size.toLong()))).entries.toList().takeLast(256).associate { it.toPair() } }
                     }
                 }
-            } }
+            } } }
             Unit
         } }
 
@@ -227,6 +236,10 @@ class RemoteContentClientImpl(
 
 
     private val transfers = Semaphore(4)
+
+    @Suppress("SwallowedException") // The cause is dropped on purpose: its message carries the URL.
+    private suspend fun <T> withoutUrlInFailure(transfer: suspend () -> T): T =
+        try { transfer() } catch (rejected: ResponseException) { throw TransferRejectedException(rejected.response.status.value) }
 
 
     override fun watchUpload(uploadUrl: String): Flow<TransferProgress?> =
