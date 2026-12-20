@@ -24,8 +24,10 @@ Contacts drive nothing else: no manager reads `ContactRecord` apart from `Contac
 
 - **Photo replacement.** A new revision is published after its variants are finalized. A connected
   contact's existing profile-room subscription delivers it live; the test requires that within 5 s
-  of the owner seeing its own publish. An offline contact's `ProfilesManager` resubscribes cached
-  profiles at `start`, so the new revision arrives on reconnect without another `observe`.
+  of the owner seeing its own publish. An offline contact's `ProfilesManager` follows its cached
+  profiles at `start` through the connector's snapshot watch, so the new revision arrives on
+  reconnect without another `observe`, even when the connector's restored subscription accepted it
+  before the manager started.
 - **Owner-only watches.** Connector watches are whole-room subscriptions. On Go, a non-owner's
   `GetLocker` on keyspaces 1, 2, 8 and 10 returns `PERMISSION_DENIED` whether or not the locker
   exists. Its snapshots and live delivery leave those keyspaces out, including changes made after
