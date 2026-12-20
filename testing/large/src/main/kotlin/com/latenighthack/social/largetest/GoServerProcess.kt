@@ -2,7 +2,9 @@ package com.latenighthack.social.largetest
 
 import java.io.File
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * A `socialtestd` child process owned by one test. The binary is built once per JVM from `go/`
@@ -79,7 +81,10 @@ class GoServerProcess private constructor(
             }, "socialtestd-stdout").apply { isDaemon = true }.start()
             val hostPort = try {
                 ready.get(30, TimeUnit.SECONDS)
-            } catch (failure: Throwable) {
+            } catch (failure: ExecutionException) {
+                process.destroyForcibly()
+                throw IllegalStateException("socialtestd did not report READY within 30s (log: $log)", failure)
+            } catch (failure: TimeoutException) {
                 process.destroyForcibly()
                 throw IllegalStateException("socialtestd did not report READY within 30s (log: $log)", failure)
             }
