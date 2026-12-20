@@ -79,7 +79,12 @@ Pending / external:
   `docs/go/relationships.md`. Fixed: contact mutations right after a restart were denied on Go
   (unattested read before the session opened); fixed in the connector (kitkit dafe17b: attested reads
   wait for a session). `AccountKeySource`/`ProfileKeySource` override `requiresAttestation` → true only
-  for keyspaces 1, 2, 8, 10 and whole-room reads; the `ContactsManagerImpl` session wait is gone. Open: a block is client-only and does not stop the blocked
+  for keyspaces 1, 2, 8, 10 and whole-room reads; the `ContactsManagerImpl` session wait is gone. The
+  same fix ended the `FoundationLargeTest` flake on Go (about 1 run in 6 under load): the session
+  stream drops for a few ms with RESOURCE_EXHAUSTED from ktbuf's 64-frame stream queues (client
+  "RPC response queue is full", server "Too many pending RPC requests"), and an owner-only read in
+  that gap went out unattested. Those drops still happen (about 17 per run); open for
+  Lockers/ktbuf. Open: a block is client-only and does not stop the blocked
   profile reading public disclosures (needs audience-scoped encrypted disclosures); profile keys cannot
   rotate (the key is the identity); `rooms.createGroup` right after restart fails until profiles load.
 - S5 slowpostd composition: waiting on the owner's review of the slowpostd plan.
