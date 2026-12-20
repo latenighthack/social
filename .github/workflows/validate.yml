@@ -5,6 +5,23 @@ on:
     branches: [main, 'fix/**']
   workflow_call:
 jobs:
+  go:
+    # The Go module (go/) has its own toolchain pin (go.mod: go 1.26.0), separate from the
+    # Go 1.24 used below only to `go install` protoc-gen-kt. Passes only once go/go.mod has
+    # dropped its local `replace` lines (scripts/release/finalize-go-mod.sh): they point at
+    # sibling checkouts that do not exist on a runner.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
   validation:
     runs-on: macos-15
     steps:

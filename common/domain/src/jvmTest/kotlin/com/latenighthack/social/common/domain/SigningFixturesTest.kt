@@ -129,7 +129,7 @@ class SigningFixturesTest {
         add("signature_omitted", "single", 3, listOf(alice), withSig(SignedContent.Signature(sig.signerKeyHash, ByteArray(0))), false)
         add("signature_truncated_63", "single", 3, listOf(alice), withSig(SignedContent.Signature(sig.signerKeyHash, sig.signature.copyOf(63))), false)
         add("signature_extended_65", "single", 3, listOf(alice), withSig(SignedContent.Signature(sig.signerKeyHash, sig.signature + byteArrayOf(0))), false,
-            "Kotlin ignores trailing signature bytes; Go requires exactly 64", kotlinAccepts = true)
+            "Kotlin (ktcrypto 0.1.1+) and Go both require exactly 64 bytes")
         add("no_signatures", "single", 3, listOf(alice), SignedContent { this.content = content }, false)
         add("two_signatures_in_single_mode", "single", 3, listOf(alice), ladder(listOf(alice, bob), 3, content), false, "single-signer verify rejects ladders")
         val wire = good.toByteArray()
