@@ -14,9 +14,9 @@ jobs:
   # validated on main (validate.yml runs the full suite on main and on PRs).
   publish:
     name: Publish to Maven Central
-    # macOS is required so the KMP iOS targets compile — an ubuntu run would silently skip them
+    # macOS (Xcode 26: ktcrypto's X-Wing needs its CryptoKit) is required so the KMP iOS targets compile — an ubuntu run would silently skip them
     # and publish an incomplete artifact set.
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
