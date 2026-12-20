@@ -66,6 +66,25 @@ account's own sessions; see `docs/keyspaces.md`. Consumers in other modules use 
 `socialtest`; everything under `internal/` is private. Rooms Join is custodial and must not be enabled
 for Slowpost.
 
+## Rooms Join (`internal/rooms`)
+
+Ported from the Kotlin Join service, with three deliberate Go-only differences (owner decision S-g,
+2026-12-20; the Kotlin server is unchanged):
+
+- An expired code reads as absent: `Join` returns `INVALID_CODE`, exactly like an unknown code, so a
+  caller cannot learn that a code exists. `JOIN_RESULT_EXPIRED` is no longer returned by Go.
+- A retry does not spend another use. `JoinRequest` has no request id, so the invitee profile id is
+  the retry key: the use ledger records an HMAC of (code, profile id) per spent use (migration 2), and a
+  profile that already holds a use of that code gets a fresh grant without spending one, even when the
+  code is now exhausted. Consequence: one profile can never consume two uses of one code (Kotlin let
+  it). Uses spent before migration 2 have no key, so a retry of those still spends.
+- Expired codes are deleted lazily: `Join` and `RevokeInviteCode` delete an expired code and its ledger
+  inside their own transaction when they look it up. There is no sweep or timer, so an expired code
+  nobody presents stays stored.
+
+The rooms tests run on memory, file SQLite and PostgreSQL (`storage_test.go`; Postgres is skipped when
+no PostgreSQL binaries are found, `ROOMS_TEST_PG_URL` points at an existing server).
+
 ## Large tests (KMP client against Go)
 
 `FoundationLargeTest` and the existing account/profiles integration tests run their unchanged bodies on

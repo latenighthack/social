@@ -2,7 +2,9 @@ package rooms
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -77,9 +79,11 @@ func (s *service) lock() string {
 	return ""
 }
 
-// load returns the decrypted secret for id, or nil when the code is unknown. Like the Kotlin
-// durable store, a code whose expiry has passed reads as absent (expiredAsAbsent).
-func (s *service) load(ctx context.Context, tx host.Tx, id []byte, expiredAsAbsent bool) (*roomsv1.InviteCodeSecret, error) {
+// load returns the decrypted secret for id, or nil when the code is unknown or expired. Like the
+// Kotlin durable store, a code whose expiry has passed reads as absent, so callers cannot tell an
+// expired code from one that never existed. The expired row is deleted here, in the caller's
+// transaction (lazy expiry; there is no periodic sweep). Callers must commit when load returns nil.
+func (s *service) load(ctx context.Context, tx host.Tx, id []byte) (*roomsv1.InviteCodeSecret, error) {
 	var ct []byte
 	err := tx.QueryRowContext(ctx, s.q(`SELECT ciphertext FROM rooms_invite_codes WHERE lookup_key = ?`+s.lock()), id).Scan(&ct)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -92,10 +96,33 @@ func (s *service) load(ctx context.Context, tx host.Tx, id []byte, expiredAsAbse
 	if err != nil {
 		return nil, err
 	}
-	if expiredAsAbsent && s.expired(secret) {
+	if s.expired(secret) {
+		if err := s.remove(ctx, tx, id); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
 	return secret, nil
+}
+
+// remove deletes a code and its use ledger.
+func (s *service) remove(ctx context.Context, tx host.Tx, id []byte) error {
+	if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM rooms_invite_code_uses WHERE lookup_key = ?`), id); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, s.q(`DELETE FROM rooms_invite_codes WHERE lookup_key = ?`), id)
+	return err
+}
+
+// inviteeKey identifies a joiner within one code's ledger: HMAC(masterKey, code id || profile id).
+// The join request carries no request id, so the invitee profile id (the member identity) is the
+// retry key. It is keyed so the unencrypted ledger does not reveal which profile joined.
+func (s *service) inviteeKey(id, profile []byte) []byte {
+	m := hmac.New(sha256.New, s.masterKey)
+	m.Write([]byte("social/invite-use/v1"))
+	m.Write(id)
+	m.Write(profile)
+	return m.Sum(nil)
 }
 
 func (s *service) expired(secret *roomsv1.InviteCodeSecret) bool {
@@ -167,16 +194,14 @@ func (s *service) join(ctx context.Context, req *roomsv1.JoinRequest) (*roomsv1.
 	var resp *roomsv1.JoinResponse
 	err := s.inTx(ctx, func(tx host.Tx) error {
 		resp = nil
-		rec, err := s.load(ctx, tx, id, false)
+		// Unknown and expired codes both read as absent (INVALID_CODE), so a caller cannot learn
+		// that an expired code exists; load deletes an expired row as it is encountered.
+		rec, err := s.load(ctx, tx, id)
 		if err != nil {
 			return err
 		}
 		if rec == nil {
 			resp = joinResult(roomsv1.JoinResult_JOIN_RESULT_INVALID_CODE)
-			return nil
-		}
-		if s.expired(rec) {
-			resp = joinResult(roomsv1.JoinResult_JOIN_RESULT_EXPIRED)
 			return nil
 		}
 		if len(rec.GetAllowedProfileId()) != 0 && string(rec.GetAllowedProfileId()) != string(req.GetInviteeProfileId()) {
@@ -194,6 +219,18 @@ func (s *service) join(ctx context.Context, req *roomsv1.JoinRequest) (*roomsv1.
 			return nil
 		}
 		if rec.GetMaxUses() != 0 {
+			// A profile that already holds a use of this code is retrying (or re-joining): answer
+			// again without spending another use, even if the code has since been exhausted.
+			invitee := s.inviteeKey(id, req.GetInviteeProfileId())
+			var seen int
+			err := tx.QueryRowContext(ctx, s.q(`SELECT 1 FROM rooms_invite_code_uses WHERE lookup_key = ? AND invitee_hash = ?`), id, invitee).Scan(&seen)
+			if err == nil {
+				resp = &roomsv1.JoinResponse{Result: roomsv1.JoinResult_JOIN_RESULT_OK, SealedInvite: sealed}
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 			if rec.GetRemainingUses() <= 0 {
 				resp = joinResult(roomsv1.JoinResult_JOIN_RESULT_EXHAUSTED)
 				return nil
@@ -207,8 +244,8 @@ func (s *service) join(ctx context.Context, req *roomsv1.JoinRequest) (*roomsv1.
 				return err
 			}
 			// use_seq counts spent uses (1..max_uses); the primary key rejects a double spend.
-			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO rooms_invite_code_uses(lookup_key, use_seq, used_at_millis) VALUES(?, ?, ?)`),
-				id, rec.GetMaxUses()-rec.GetRemainingUses(), s.deps.Clock.Now().UnixMilli()); err != nil {
+			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO rooms_invite_code_uses(lookup_key, use_seq, used_at_millis, invitee_hash) VALUES(?, ?, ?, ?)`),
+				id, rec.GetMaxUses()-rec.GetRemainingUses(), s.deps.Clock.Now().UnixMilli(), invitee); err != nil {
 				return err
 			}
 		}
@@ -231,7 +268,7 @@ func (s *service) RevokeInviteCode(ctx context.Context, req *roomsv1.RevokeInvit
 		err := s.inTx(ctx, func(tx host.Tx) error {
 			result = roomsv1.JoinResult_JOIN_RESULT_INVALID_CODE
 			// Durable-store semantics: an expired code reads as absent, so it cannot be revoked.
-			rec, err := s.load(ctx, tx, id, true)
+			rec, err := s.load(ctx, tx, id)
 			if err != nil || rec == nil {
 				return err
 			}
@@ -239,10 +276,7 @@ func (s *service) RevokeInviteCode(ctx context.Context, req *roomsv1.RevokeInvit
 				result = roomsv1.JoinResult_JOIN_RESULT_UNAUTHORIZED
 				return nil
 			}
-			if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM rooms_invite_code_uses WHERE lookup_key = ?`), id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM rooms_invite_codes WHERE lookup_key = ?`), id); err != nil {
+			if err := s.remove(ctx, tx, id); err != nil {
 				return err
 			}
 			result = roomsv1.JoinResult_JOIN_RESULT_OK
