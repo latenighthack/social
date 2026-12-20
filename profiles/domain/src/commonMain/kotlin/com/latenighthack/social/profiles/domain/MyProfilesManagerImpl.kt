@@ -166,13 +166,25 @@ class MyProfilesManagerImpl(
                 coroutineScope {
                     val observers = mutableMapOf<ProfileId, Job>()
                     var previous = emptySet<ProfileId>()
-                    sourceClient(client).watchAll(accountRoom).collect { sources ->
+                    // The confirmation behind [isLoaded], as in contacts: the connector confirms a
+                    // subscription only once it has applied the room's server snapshot to the cache.
+                    // Offline it never returns, and cached sources keep loading through watchAll.
+                    val confirmed = MutableStateFlow(false)
+                    launch {
+                        sourceClient(client).subscribeToRoom(accountRoom, waitForSubscription = true)
+                        confirmed.value = true
+                    }
+                    var confirmedApplied = false
+                    combine(sourceClient(client).watchAll(accountRoom), confirmed) { sources, ok -> sources to ok }.collect { (cachedSources, ok) ->
+                        // Once confirmed, re-read the cache: it holds the server snapshot, which
+                        // [cachedSources] may predate.
+                        val sources = if (ok) sourceClient(client).watchAll(accountRoom).first() else cachedSources
                         val ids = sources.values.mapNotNull { it.profileId }.toSet()
                         val removed = previous - ids
                         removed.forEach { observers.remove(it)?.cancel() }
                         keyPairs.update { it - removed }
                         _profiles.update { it - removed }
-                        loadProfiles(accountRoom, sources.values)
+                        loadProfiles(accountRoom, sources.values, confirm = ok && !confirmedApplied)
                         for (id in ids) if (id !in observers) {
                             observers[id] = launch {
                                 profileClient(client).watch(id.toRoomId(), id.toProfileLockerId()).collect { value ->
@@ -185,13 +197,20 @@ class MyProfilesManagerImpl(
                             }
                         }
                         previous = ids
-                        _isLoaded.value = true
+                        if (ok) {
+                            confirmedApplied = true
+                            _isLoaded.value = true
+                        }
                     }
                 }
             }
     }
 
-    private suspend fun loadProfiles(accountRoom: RoomId, sources: Collection<ProfileSource>) {
+    /**
+     * Loads [sources]' keys and cached profiles. With [confirm], each profile room's server snapshot
+     * is applied first, so every profile the server holds is in [_profiles] when this returns.
+     */
+    private suspend fun loadProfiles(accountRoom: RoomId, sources: Collection<ProfileSource>, confirm: Boolean) {
         val lockers = lockers ?: return
         val sourceClient = sourceClient(lockers)
         val profileClient = profileClient(lockers)
@@ -206,7 +225,7 @@ class MyProfilesManagerImpl(
             val keyPair = Secp256r1KeyPair.fromPrivateKey(privateBytes) ?: continue
             account.requireOperationOwner()
         keyPairs.update { it + (profileId to keyPair) }
-            profileClient.subscribeToRoom(profileId.toRoomId(), waitForSubscription = false)
+            profileClient.subscribeToRoom(profileId.toRoomId(), waitForSubscription = confirm)
             val cached = profileClient.watch(profileId.toRoomId(), profileId.toProfileLockerId()).first()
             if (cached is TypedLockerUpdate.Present) {
                 _profiles.update { it + (profileId to cached.value) }
