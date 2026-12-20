@@ -53,11 +53,14 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.util.Collections
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -357,6 +360,49 @@ class RelationshipsLargeTest {
         withTimeout(30_000) { bob.profiles.watchProfile(aliceProfile).first { it?.displayName() == "Alice After Block" } }
 
         listOf(second, restarted, bob).forEach { it.close() }
+    }
+
+    @Test(timeout = 120_000)
+    fun `an empty contact list is only reported once the server has been read`() = relationshipsTest { server ->
+        val (alice, _) = account(server.rpcClient, "Alice")
+        val (bob, bobProfile) = account(server.rpcClient, "Bob")
+        alice.contacts.add(bobProfile)
+
+        // A new device of Alice starts with an empty cache and watches contacts from the start,
+        // recording whether each emission arrived while the contacts were known to be loaded.
+        val second = device(server.rpcClient)
+        assertFalse(second.contacts.isLoaded.value)
+        val emissions = Collections.synchronizedList(mutableListOf<Pair<Boolean, List<Contact>>>())
+        val watcher = launch { second.contacts.watchContacts().collect { emissions += second.contacts.isLoaded.value to it } }
+        second.account.restoreAccount(alice.account.exportIdentity().privateKey)
+        second.ready()
+
+        // Once loaded, the contact is there with no further waiting.
+        withTimeout(30_000) { second.contacts.isLoaded.first { it } }
+        assertNotNull(withTimeout(10_000) { second.contacts.watchContacts().first() }.of(bobProfile))
+        assertTrue(second.contacts.isLoaded.value)
+
+        // Another device unfriends Bob: the empty list now means "no contacts".
+        alice.contacts.unfriend(bobProfile)
+        withTimeout(30_000) { second.contacts.watchContacts().first { it.of(bobProfile) == null } }
+        withTimeout(30_000) { while (emissions.none { (loaded, contacts) -> loaded && contacts.isEmpty() }) delay(50) }
+        assertTrue(second.contacts.isLoaded.value)
+        watcher.cancelAndJoin()
+
+        val seen = synchronized(emissions) { emissions.toList() }
+        // Every loaded emission before the unfriend carries Bob; none is a premature empty list.
+        // (The emission that first carries Bob may predate the flag, so none is required to follow it.)
+        val firstEmptyWhileLoaded = seen.indexOfFirst { (loaded, contacts) -> loaded && contacts.isEmpty() }
+        assertTrue(
+            seen.take(firstEmptyWhileLoaded).filter { it.first }.all { it.second.of(bobProfile) != null },
+            "a loaded emission before the unfriend was missing Bob: $seen",
+        )
+
+        // Stopping resets it.
+        second.contacts.stop()
+        assertFalse(second.contacts.isLoaded.value)
+
+        listOf(second, bob, alice).forEach { it.close() }
     }
 
     @Test(timeout = 120_000)
