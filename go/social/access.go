@@ -6,7 +6,8 @@ import (
 	"github.com/latenighthack/lockers/go/lockers"
 )
 
-// Social's private keyspaces (docs/keyspaces.md, "Access (Go server)"). Each is used only inside
+// The account room's private keyspaces (docs/keyspaces.md, "Access (Go server)"), Social's own plus
+// those consumers allocate in the account room. Each is used only inside
 // the owner's account room, is covered by the account room's ROOM lock (the account key), and has
 // no non-owner reader, so the Go host serves it only to sessions attesting with that key. Every
 // other Social keyspace stays open: profile disclosures and room data are read by other profiles,
@@ -16,10 +17,11 @@ const (
 	keyspaceProfileSecrets = 2  // profiles/domain ProfileKeyspaces.PROFILE_SOURCE
 	keyspaceAccountRooms   = 8  // rooms/domain RoomsKeyspaces.ACCOUNT_ROOMS
 	keyspaceContacts       = 10 // contacts/domain ContactsKeyspaces.CONTACTS
+	keyspaceSlowpostMail   = 40 // slowpost client mail state, kept in the account room
 )
 
 // AccessPolicy is Social's owner-only read policy for a Lockers Go host: the account-room
-// keyspaces 1, 2, 8 and 10 are owner-only and everything else is open. It is decided from the
+// keyspaces 1, 2, 8, 10 and 40 are owner-only and everything else is open. It is decided from the
 // keyspace alone (the room is not consulted): those numbers are allocated to the account room
 // only, and account rooms are not distinguishable from other public-keyed rooms by id.
 //
@@ -27,7 +29,7 @@ const (
 // lockers.Config.AccessPolicy directly. The Kotlin server has no access policy and ignores it.
 func AccessPolicy(_ []byte, keyspace int32) lockers.Access {
 	switch keyspace {
-	case keyspaceAccountState, keyspaceProfileSecrets, keyspaceAccountRooms, keyspaceContacts:
+	case keyspaceAccountState, keyspaceProfileSecrets, keyspaceAccountRooms, keyspaceContacts, keyspaceSlowpostMail:
 		return lockers.AccessOwnerOnly
 	}
 	return lockers.AccessOpen

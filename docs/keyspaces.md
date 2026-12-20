@@ -26,7 +26,10 @@ here before shipping a new feature.
 | 17 | gwb/widgets-domain | `WidgetsKeyspaces.WIDGET_STATE` | widget child room | generator `GenState` JSON | open: shared room content |
 | 18 | gwb/widgets-domain | `WidgetsKeyspaces.WIDGET_KV` | widget child room | agent notes/counters (locker id = sha256(key)) | open: shared room content |
 | 19 | gwb (reserved) | — | — | reserved for widgets growth | open |
-| 20+ | unallocated | | | | open |
+| 20–39 | unallocated | | | | open |
+| 40 | slowpost client (mail) | — | account | Slowpost mail state | **owner-only**: read only by the owner's Slowpost client; account room ROOM lock |
+| 41 | slowpost client (friends) | — | rendezvous | Slowpost friend exchange | open: read by both parties of the exchange |
+| 42+ | unallocated | | | | open |
 
 ## Access (Go server)
 
@@ -39,7 +42,7 @@ is world-readable and the account room's secrets rely on their encryption. The p
 compose Social otherwise pass it to `lockers.Config.AccessPolicy`.
 
 The policy sees only `(room, keyspace)`, so it is decided by keyspace number alone. That is safe because
-1, 2, 8 and 10 are used only in the account room. The room id can't decide it: account, profile, group
+1, 2, 8, 10 and 40 are used only in the account room. The room id can't decide it: account, profile, group
 and derived child rooms are all public-keyed ids (key ‖ marker) and indistinguishable. **A keyspace
 used in the account room must never be reused in any other room**, or it becomes unreadable there to
 everyone but that room's lock holder.
@@ -55,5 +58,6 @@ defers everything else to the account.
 
 Signature labels are separate from locker keyspaces: profile disclosure = 1, room-info disclosure = 2,
 message = 3, read receipt = 4, typing = 5, direct invite = 6, login.v2 account authorization = 7
-(`AccountAuthorization`, see `docs/go/login-v2.md`). Receipt and typing signatures bind the
+(`AccountAuthorization`, see `docs/go/login-v2.md`), Slowpost letter = 8 (signed with the sender's
+profile key through `MyProfilesManager.sign`). Receipt and typing signatures bind the
 claimed profile and room as well as the content; a shared room write key is not proof of authorship.

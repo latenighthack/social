@@ -55,7 +55,7 @@ class AccountKeySource(
         keyspace == null || keyspace.value in OWNER_ONLY_KEYSPACES
 
     private companion object {
-        // Account state, profile secrets, account rooms and contacts: see docs/keyspaces.md.
-        val OWNER_ONLY_KEYSPACES = setOf(1L, 2L, 8L, 10L)
+        // Account state, profile secrets, account rooms, contacts and Slowpost mail state: see docs/keyspaces.md.
+        val OWNER_ONLY_KEYSPACES = setOf(1L, 2L, 8L, 10L, 40L)
     }
 }

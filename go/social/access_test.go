@@ -25,8 +25,8 @@ import (
 )
 
 func TestAccessPolicyMarksOnlyAccountRoomKeyspacesOwnerOnly(t *testing.T) {
-	ownerOnly := []int32{1, 2, 8, 10}
-	for ks := int32(-1); ks <= 20; ks++ {
+	ownerOnly := []int32{1, 2, 8, 10, 40}
+	for ks := int32(-1); ks <= 50; ks++ {
 		want := lockers.AccessOpen
 		if slices.Contains(ownerOnly, ks) {
 			want = lockers.AccessOwnerOnly
@@ -63,8 +63,8 @@ func TestOwnerOnlyKeyspacesOverTheWire(t *testing.T) {
 }
 
 var (
-	ownerOnlyKeyspaces = []int64{1, 2, 8, 10}
-	openKeyspaces      = []int64{3, 4, 9}
+	ownerOnlyKeyspaces = []int64{1, 2, 8, 10, 40}
+	openKeyspaces      = []int64{3, 4, 9, 41}
 )
 
 func runOwnerOnlyOverTheWire(t *testing.T, srv *lockerstest.Server) {
