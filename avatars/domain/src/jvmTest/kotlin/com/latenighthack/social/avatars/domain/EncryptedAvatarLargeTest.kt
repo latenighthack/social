@@ -16,7 +16,11 @@ import com.latenighthack.social.account.domain.AccountManager.Lifecycle
 import com.latenighthack.social.account.domain.AccountManagerImpl
 import com.latenighthack.social.largetest.ContentAdapter
 import com.latenighthack.social.largetest.ContentFixture
+import com.latenighthack.social.largetest.SecretLeakGuard
 import com.latenighthack.social.largetest.runContentServerTest
+import com.latenighthack.social.observability.NoopSocialTelemetry
+import com.latenighthack.social.observability.SocialTelemetry
+import com.latenighthack.social.observability.observedBy
 import com.latenighthack.social.profiles.domain.MyProfilesManagerImpl
 import com.latenighthack.social.profiles.domain.ProfileKeySource
 import com.latenighthack.social.profiles.domain.ProfilesManagerImpl
@@ -84,21 +88,22 @@ class EncryptedAvatarLargeTest(private val adapter: ContentAdapter) {
     private class Device(
         private val rpc: RpcClient,
         val persistence: Persistence = Persistence(),
+        telemetry: SocialTelemetry = NoopSocialTelemetry,
         wrap: (RemoteContentClient, HttpClient) -> RemoteContentClient = { client, _ -> client },
     ) {
         val http = HttpClient(CIO)
-        val content = wrap(RemoteContentClientImpl(rpc, http), http)
-        val account = AccountManagerImpl(KeyValueStore(persistence.accountKeys))
-        val myProfiles = MyProfilesManagerImpl(account)
+        val content = wrap(RemoteContentClientImpl(rpc, http).observedBy(telemetry), http)
+        val account = AccountManagerImpl(KeyValueStore(persistence.accountKeys)).observedBy(telemetry)
+        val myProfiles = MyProfilesManagerImpl(account).observedBy(telemetry)
         private val keys = AccountKeySource(account)
         private val profileKeys = ProfileKeySource(myProfiles, keys)
         private val database: Database = createDatabase(
             ConnectorStorage.configuration(persistence.name, ProfilesStorage.definitions + RemoteContentStorage.definitions + AvatarsStorage.definitions),
             persistence.file.absolutePath,
         )
-        val uploader = RemoteContentUploaderImpl(content, database, retryIntervalMillis = 200)
-        val profiles = ProfilesManagerImpl(database)
-        val avatars = AvatarsManagerImpl(myProfiles, content, uploader, database)
+        val uploader = RemoteContentUploaderImpl(content, database, retryIntervalMillis = 200).observedBy(telemetry)
+        val profiles = ProfilesManagerImpl(database).observedBy(telemetry)
+        val avatars = AvatarsManagerImpl(myProfiles, content, uploader, database).observedBy(telemetry)
         lateinit var lockers: LockersClient
 
         suspend fun open(): Device {
@@ -208,6 +213,34 @@ class EncryptedAvatarLargeTest(private val adapter: ContentAdapter) {
             assertFails { stranger.avatars.load(forged, "original") }
 
             listOf(stranger, bob, second, alice).forEach { it.close() }
+        }
+
+    @Test(timeout = 120_000)
+    fun `setting and loading an avatar keeps keys out of telemetry, output and error text`() =
+        runContentServerTest(adapter) { server, _ ->
+            val guard = SecretLeakGuard()
+            val alice = Device(server.rpcClient, telemetry = guard.telemetry).open()
+            val profile = guard.run {
+                alice.account.createAccount()
+                alice.ready()
+                alice.myProfiles.createProfile("Alice")
+            }
+            val (photo, _) = variants(seed = 1)
+            guard.run { alice.avatars.setAvatar(profile, photo) }
+            val published = withTimeout(30_000) { alice.myProfiles.watchProfile(profile).first { it?.avatarDisclosure()?.revision == 1L }!! }
+            guard.run { alice.avatars.load(published, "original") }
+            published.avatarDisclosure()!!.variants.forEach { guard.secret("content key ${it.variant}", it.contentKey) }
+            guard.secret("account private key", alice.account.exportIdentity().privateKey)
+            // A forged disclosure (an uncached revision, a wrong key) fails to decrypt; its error text
+            // must not carry the key it was given.
+            val wrongKey = ByteArray(32) { 7 }
+            guard.secret("wrong content key", wrongKey)
+            val genuine = published.avatarDisclosure()!!
+            val forged = Profile { replaceDisclosure { avatar = genuine.copy(revision = 99, variants = genuine.variants.map { it.copy(contentKey = wrongKey) }) } }
+            guard.failure { alice.avatars.load(forged, "original") }
+
+            guard.assertClean()
+            alice.close()
         }
 
     @Test(timeout = 120_000)

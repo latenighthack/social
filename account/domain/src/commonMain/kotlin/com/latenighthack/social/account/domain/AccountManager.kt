@@ -55,7 +55,9 @@ interface AccountManager : com.latenighthack.social.runtime.AccountSession {
     suspend fun unprotectSecret(context: String, ciphertext: ByteArray): ByteArray
 
     /** An account's identity secret: its account id paired with the raw private key that backs it. */
-    class Identity(val accountId: ByteArray, val privateKey: ByteArray)
+    class Identity(val accountId: ByteArray, val privateKey: ByteArray) {
+        override fun toString(): String = "Identity(redacted)"
+    }
 
     /** The observable account state. */
     sealed interface Lifecycle {
