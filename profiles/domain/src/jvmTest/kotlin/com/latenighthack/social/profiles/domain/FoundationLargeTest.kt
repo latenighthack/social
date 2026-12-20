@@ -124,6 +124,11 @@ class FoundationLargeTest {
         fun profileClient() = lockers.typed(ProfileKeyspaces.PROFILE, Profile::toByteArray, Profile.Companion::fromByteArray)
         fun sourceClient() = lockers.typed(ProfileKeyspaces.PROFILE_SOURCE, ProfileSource::toByteArray, ProfileSource.Companion::fromByteArray)
         fun accountStateClient() = lockers.typed(ACCOUNT_STATE, ::rawBytes, ::rawBytes)
+
+        /** Rewrites [profile]'s locker unchanged, directly on the client rather than through a manager. */
+        suspend fun pendingProfileWrite(profile: ProfileId) =
+            lockers.typed(ProfileKeyspaces.PROFILE, ::rawBytes, ::rawBytes)
+                .updateLocker(profile.toRoomId(), profile.toProfileLockerId()) { it }
     }
 
     private suspend fun device(rpc: RpcClient, persistence: Persistence = Persistence(), signOutWaitMillis: Long = 10_000) =
@@ -349,27 +354,53 @@ class FoundationLargeTest {
 
             network.goOffline()
             realTime { device.lockers.isConnected.first { !it } }
-            val rename = async(Dispatchers.Default) {
-                device.profiles.updateProfile(profile) { replaceDisclosure { displayName { value = "Offline Edit" } } }
-            }
-            realTime { network.heldRequests.first { it > 0 } }
+            // A write outside the managers: stopping them for sign-out does not cancel it.
+            val write = async(Dispatchers.Default) { device.pendingProfileWrite(profile) }
+            realTime { device.lockers.pendingWrites.first { !it.isSettled } }
 
             val refused = assertFailsWith<AccountManager.PendingChangesException> { device.signOut() }
             assertTrue(refused.offline)
+            assertEquals(1, refused.inFlightWrites)
 
-            // Nothing was stopped or cleared: the account, its cache and the pending write remain.
+            // Nothing was cleared: the account, its cache and the pending write remain, and the
+            // managers run again.
             assertContentEquals(accountId, device.account.exportIdentity().accountId)
             assertIs<Lifecycle.Ready>(device.account.lifecycle.value)
             assertTrue(device.connectorRows() >= rows)
-            assertFalse(rename.isCompleted)
+            assertFalse(write.isCompleted)
 
             // Back online, the write lands and the managers still observe the account.
             network.goOnline()
-            realTime { rename.await() }
-            realTime { device.profiles.watchProfile(profile).first { it?.displayName() == "Offline Edit" } }
+            realTime { write.await() }
+            device.profiles.updateProfile(profile) { replaceDisclosure { displayName { value = "Online Edit" } } }
+            realTime { device.profiles.watchProfile(profile).first { it?.displayName() == "Online Edit" } }
             realTime { device.lockers.awaitConnected() }
             assertTrue(device.signOut().serverSessionDestroyed)
             assertEquals(0, device.connectorRows())
+        }
+
+    @Test(timeout = 60_000)
+    fun `signing out offline with nothing pending revokes the session on the device only`() =
+        runSocialServerTest { server ->
+            val network = NetworkSwitch(server.rpcClient)
+            val device = device(network, signOutWaitMillis = 1_000)
+            device.createAccount()
+            device.profiles.createProfile("Sent")
+
+            network.goOffline()
+            realTime { device.lockers.isConnected.first { !it } }
+            assertTrue(device.lockers.pendingWrites.value.isSettled)
+
+            assertFalse(device.signOut().serverSessionDestroyed)
+            device.account.lifecycle.first { it is Lifecycle.SignedOut }
+            assertFails { device.account.exportIdentity() }
+            assertEquals(0, device.connectorRows())
+
+            network.goOnline()
+            device.open()
+            device.createAccount()
+            assertEquals(emptyList(), device.profiles.getProfileList().first())
+            device.close()
         }
 
     @Test(timeout = 60_000)
@@ -388,15 +419,13 @@ class FoundationLargeTest {
 
             network.goOffline()
             realTime { device.lockers.isConnected.first { !it } }
-            val rename = async(Dispatchers.Default) {
-                runCatching { device.profiles.updateProfile(profile) { replaceDisclosure { displayName { value = "Discarded" } } } }
-            }
-            realTime { network.heldRequests.first { it > 0 } }
+            val write = async(Dispatchers.Default) { runCatching { device.pendingProfileWrite(profile) } }
+            realTime { device.lockers.pendingWrites.first { !it.isSettled } }
             assertFailsWith<AccountManager.PendingChangesException> { device.signOut() }
 
             // Offline, the server session cannot be destroyed: it is revoked here only.
             assertFalse(device.signOut(discardPendingChanges = true).serverSessionDestroyed)
-            assertTrue(realTime { rename.await() }.isFailure)
+            assertTrue(realTime { write.await() }.isFailure)
             device.account.lifecycle.first { it is Lifecycle.SignedOut }
             assertFails { device.account.exportIdentity() }
             assertEquals(0, device.connectorRows())
@@ -452,16 +481,12 @@ class FoundationLargeTest {
      */
     private class NetworkSwitch(private val delegate: RpcClient) : RpcClient {
         private val online = MutableStateFlow(true)
-        val heldRequests = MutableStateFlow(0)
 
         fun goOffline() { online.value = false }
         fun goOnline() { online.value = true }
 
         override suspend fun unaryCall(method: RpcMethodSpecifier, headers: Map<String, String>, request: ByteArray): RpcResponse {
-            if (!online.value) {
-                heldRequests.update { it + 1 }
-                try { online.first { it } } finally { heldRequests.update { it - 1 } }
-            }
+            if (!online.value) online.first { it }
             return delegate.unaryCall(method, headers, request)
         }
 

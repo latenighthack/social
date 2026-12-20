@@ -10,11 +10,12 @@ import kotlinx.coroutines.withContext
 
 /**
  * The database must be composed and opened by the host before calling this function. A sign-out
- * that a crash interrupted is finished first; a host that registers push tokens rotates its token
- * when that happens, because the old server session could not be destroyed.
+ * that a crash interrupted is finished first, destroying the old server session when the server is
+ * reachable; a host that registers push tokens rotates its token when that result reports
+ * `serverSessionDestroyed == false`.
  */
 suspend fun SocialComponent.startSocial(connectorState: KeyValueStore, version: Version): LockersClient {
-    account.finishInterruptedSignOut(database, connectorState)
+    account.finishInterruptedSignOut(database, connectorState, rpcClient)
     lifecycles.forEach { it.prepare() }
     return startManagers(connectorState, version)
 }

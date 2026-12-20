@@ -12,7 +12,7 @@ sealed interface AccountResult {
     data class SignedOut(val serverSessionDestroyed: Boolean) : AccountResult
 
     /**
-     * Sign-out was refused because changes have not reached the server (for example offline). The
+     * Sign-out was refused because changes are still pending and have not reached the server. The
      * account stays signed in. Ask the user before signing out with `discardPendingChanges = true`.
      */
     data object PendingChanges : AccountResult

@@ -121,7 +121,9 @@ is merged (server-confirmed contacts; start a `watchContacts` collector only aft
 - S-k avatars: accepted for v1 as is.
 - S-l: add a connector cache-clear API in Lockers for account switch. Adopted on `feat/account-clear`:
   sign-out clears the client before revoking the key, refuses while changes are unsent unless
-  discarded, and a persisted marker finishes an interrupted sign-out on launch.
+  discarded, and a persisted marker finishes an interrupted sign-out on launch. Follow-ups on
+  `feat/account-clear-followups` (kitkit 78de327): the clear waits for writes to settle, offline
+  sign-out proceeds when nothing is pending, and launch recovery destroys the old server session.
 - S-m: Fullhouse readAuthority waits until Fullhouse moves to the Go server.
 - S-n: Social owns the owner-only keyspace list (keyspace 40 stays in it).
 - Label 8 (Slowpost letters) is frozen.
