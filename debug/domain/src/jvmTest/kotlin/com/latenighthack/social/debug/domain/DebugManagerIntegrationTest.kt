@@ -30,7 +30,8 @@ import kotlin.test.assertNotNull
 @Suppress("UNCHECKED_CAST")
 class DebugManagerIntegrationTest {
 
-    private val ACCOUNT_KEYSPACE = LockerKeyspace { value = 1L }
+    private val ACCOUNT_KEYSPACE = LockerKeyspace { value = 21L }
+    private val PRIVATE_KEYSPACE = LockerKeyspace { value = 1L }
     private val UNKNOWN_KEYSPACE = LockerKeyspace { value = 30L }
 
     private suspend fun newClient(rpcClient: RpcClient): LockersClient {
@@ -53,7 +54,8 @@ class DebugManagerIntegrationTest {
     }
 
     private fun codecs() = LockerCodecs.builder()
-        .register(1L, "account") { AccountState.fromByteArray(it).toValue() }
+        .register(21L, "account") { AccountState.fromByteArray(it).toValue() }
+        .register(1L, "private") { AccountState.fromByteArray(it).toValue() }
         .build()
 
     @Test(timeout = 60_000)
@@ -63,6 +65,7 @@ class DebugManagerIntegrationTest {
             val roomId = RoomId(Random.nextBytes(32))
             val account = lockers.typed(ACCOUNT_KEYSPACE, AccountState::toByteArray, AccountState.Companion::fromByteArray)
             val unknown = lockers.typed(UNKNOWN_KEYSPACE, AccountState::toByteArray, AccountState.Companion::fromByteArray)
+            val private = lockers.typed(PRIVATE_KEYSPACE, AccountState::toByteArray, AccountState.Companion::fromByteArray)
             account.subscribeToRoom(roomId)
 
             account.updateLocker(roomId, LockerId(Random.nextBytes(16), ACCOUNT_KEYSPACE)) {
@@ -71,14 +74,17 @@ class DebugManagerIntegrationTest {
             unknown.updateLocker(roomId, LockerId(Random.nextBytes(16), UNKNOWN_KEYSPACE)) {
                 AccountState(createdAtMillis = 99L)
             }
+            private.updateLocker(roomId, LockerId(Random.nextBytes(16), PRIVATE_KEYSPACE)) {
+                AccountState(createdAtMillis = 123L)
+            }
 
             val debug = DebugManagerImpl(codecs())
             debug.start(lockers)
 
             // Both lockers are already cached, so they surface in the seed the flow emits first.
-            val dump = debug.watchLockers().first { it.containsKey("1 (account)") && it.containsKey("30") }
+            val dump = debug.watchLockers().first { it.containsKey("21 (account)") && it.containsKey("30") && it.containsKey("1 (private)") }
 
-            val accountEntries = dump["1 (account)"] as List<Map<String, Any?>>
+            val accountEntries = dump["21 (account)"] as List<Map<String, Any?>>
             assertEquals(1, accountEntries.size)
             val accountValue = accountEntries.first()["value"] as Map<String, Any?>
             assertEquals(42L, accountValue["createdAtMillis"])
@@ -92,6 +98,11 @@ class DebugManagerIntegrationTest {
             // No codec for keyspace 30: the value is the raw base64 of the stored bytes, not decoded.
             assertNotNull(unknownValue["raw"])
             assertEquals(null, unknownValue["createdAtMillis"])
+
+            // A private account-room keyspace is listed but never shown, even with a codec registered.
+            val privateEntries = dump["1 (private)"] as List<Map<String, Any?>>
+            assertEquals(1, privateEntries.size)
+            assertEquals(mapOf<String, Any?>("redacted" to true), privateEntries.first()["value"])
 
             debug.stop()
             lockers.close()
@@ -118,7 +129,7 @@ class DebugManagerIntegrationTest {
                         ready.complete(Unit)
                         return@collect
                     }
-                    val entries = dump["1 (account)"] as? List<Map<String, Any?>>
+                    val entries = dump["21 (account)"] as? List<Map<String, Any?>>
                     if (entries != null && entries.size >= 2 && !twoSeen.isCompleted) {
                         twoSeen.complete(dump)
                     }
@@ -134,7 +145,7 @@ class DebugManagerIntegrationTest {
             }
 
             val dump = twoSeen.await()
-            val entries = dump["1 (account)"] as List<Map<String, Any?>>
+            val entries = dump["21 (account)"] as List<Map<String, Any?>>
             assertEquals(2, entries.size)
 
             job.cancel()

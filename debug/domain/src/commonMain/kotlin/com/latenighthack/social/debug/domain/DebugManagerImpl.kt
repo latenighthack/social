@@ -71,12 +71,24 @@ class DebugManagerImpl(
     }
 
     private fun LockerClient.LockerUpdate.toEntry(codec: LockerCodec?): Map<String, Any?> {
-        val value = codec?.let { runCatching { it.decode(payload) }.getOrNull() }
-            ?: mapOf("raw" to payload.toBase64String())
+        val value = if ((lockerId.keyspace?.value ?: 0L) in PRIVATE_KEYSPACES) {
+            REDACTED
+        } else {
+            codec?.let { runCatching { it.decode(payload) }.getOrNull() }
+                ?: mapOf("raw" to payload.toBase64String())
+        }
         return mapOf(
             "room" to roomId.rawValue.toBase64String(),
             "key" to lockerId.rawValue.toBase64String(),
             "value" to value,
         )
+    }
+
+    private companion object {
+        // The account room's private keyspaces (docs/keyspaces.md, owner-only on the Go server):
+        // account state, profile secrets, account rooms, contacts and Slowpost mail state. They hold
+        // private keys and other secrets, so the dump lists them but never shows their contents.
+        val PRIVATE_KEYSPACES = setOf(1L, 2L, 8L, 10L, 40L)
+        val REDACTED: Map<String, Any?> = mapOf("redacted" to true)
     }
 }

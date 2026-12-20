@@ -16,7 +16,9 @@ interface DebugManager {
     /**
      * A live view of all known lockers, grouped by keyspace. The map is keyspace label →
      * list of `{ "room", "key", "value" }` entries, where `value` is the decoded map (or
-     * `{ "raw": <base64> }` when the keyspace has no codec). Re-emits on every locker change.
+     * `{ "raw": <base64> }` when the keyspace has no codec). The account room's private keyspaces
+     * (1, 2, 8, 10 and 40 in docs/keyspaces.md) are listed but their value is always
+     * `{ "redacted": true }`, since they hold private keys. Re-emits on every locker change.
      */
     fun watchLockers(): Flow<Map<String, Any?>>
 }
