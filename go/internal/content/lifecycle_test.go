@@ -663,38 +663,50 @@ func TestFromConfigBuildsAdapters(t *testing.T) {
 
 // --- secrets ---
 
+// No capability (upload URL, token, signature, header value) reaches a log line, a slog attribute or
+// an error response, on the success paths and the failure paths alike.
 func TestCapabilitiesAreNeverLogged(t *testing.T) {
 	var buf bytes.Buffer
 	oldLog, oldSlog := log.Writer(), slog.Default()
 	log.SetOutput(&buf)
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer func() { log.SetOutput(oldLog); slog.SetDefault(oldSlog) }()
 
 	var secrets []string
+	var failures strings.Builder // what a caller sees when a request is refused
+	refused := func(status int, body []byte, h http.Header) {
+		fmt.Fprintf(&failures, "%d %s %v\n", status, body, h)
+	}
 	for _, f := range []flow{flows[0], flows[3]} {
 		e := newEnv(t, f)
 		r := e.reserve(png, true)
+		secrets = append(secrets, r.Upload.Url)
 		if u, _ := url.Parse(r.Upload.Url); u != nil && u.RawQuery != "" {
 			secrets = append(secrets, u.RawQuery)
 			for _, v := range u.Query() {
 				secrets = append(secrets, v...)
 			}
 		}
+		for _, h := range r.Upload.Headers {
+			secrets = append(secrets, h.Value)
+		}
 		e.upload(r, png)
 		e.upload(r, []byte("tamper")) // exercise error paths too
 		e.finalize(r.AssetId, nil)
 		c := e.create("")
-		secrets = append(secrets, c.UploadUrl[strings.Index(c.UploadUrl, "?")+1:])
+		secrets = append(secrets, c.UploadUrl, c.UploadUrl[strings.Index(c.UploadUrl, "?")+1:])
 		e.do("PUT", c.UploadUrl, []byte("x"))
-		e.do("PUT", c.UploadUrl+"0", []byte("x"))
+		refused(e.do("PUT", c.UploadUrl+"0", []byte("x")))
+		refused(e.do("PUT", r.Upload.Url+"0", []byte("x")))
 	}
+	text := buf.String() + failures.String()
 	for _, s := range secrets {
-		if len(s) > 8 && strings.Contains(buf.String(), s) {
-			t.Fatalf("a capability was logged: %q", s)
+		if len(s) > 8 && strings.Contains(text, s) {
+			t.Fatalf("a capability was logged or returned in an error: %q", s)
 		}
 	}
-	if strings.Contains(buf.String(), "upload_token") || strings.Contains(buf.String(), "X-Amz-Signature") {
-		t.Fatalf("query strings were logged: %s", buf.String())
+	if strings.Contains(text, "upload_token") || strings.Contains(text, "X-Amz-Signature") {
+		t.Fatalf("query strings were logged: %s", text)
 	}
 }
 

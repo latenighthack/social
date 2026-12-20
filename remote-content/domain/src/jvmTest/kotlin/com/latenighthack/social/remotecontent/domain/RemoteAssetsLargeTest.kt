@@ -6,11 +6,14 @@ import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.ktstore.Database
 import com.latenighthack.social.largetest.ContentAdapter
 import com.latenighthack.social.largetest.ContentFixture
+import com.latenighthack.social.largetest.SecretLeakGuard
 import com.latenighthack.social.largetest.runContentServerTest
+import com.latenighthack.social.observability.NoopSocialTelemetry
+import com.latenighthack.social.observability.SocialTelemetry
+import com.latenighthack.social.observability.observedBy
 import com.latenighthack.social.remotecontent.v1.UploadCapability
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.ClientRequestException
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -50,9 +53,9 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
         fun adapters() = ContentAdapter.entries.toList()
     }
 
-    private class Client(rpc: RpcClient) {
+    private class Client(rpc: RpcClient, telemetry: SocialTelemetry = NoopSocialTelemetry) {
         val http = HttpClient(CIO)
-        val content = RemoteContentClientImpl(rpc, http)
+        val content = RemoteContentClientImpl(rpc, http).observedBy(telemetry)
     }
 
     private fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -140,11 +143,44 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
                 val other = ByteArray(ciphertext.size) { 0x55 }
                 val put = kotlin.runCatching { client.content.putAsset(original.upload!!, other) }
                 if (adapter == ContentAdapter.FILESYSTEM) {
-                    assertEquals(409, (put.exceptionOrNull() as ClientRequestException).response.status.value)
+                    assertEquals(409, (put.exceptionOrNull() as TransferRejectedException).status)
                 }
                 val refinalize = kotlin.runCatching { client.content.finalizeAsset(original.assetId, "original", sha256(other)) }
                 assertEquals(Codes.FAILED_PRECONDITION, (refinalize.exceptionOrNull() as RpcResponseException).code)
                 assertContentEquals(ciphertext, fetch(client.content, fixture, original.assetId, "original"))
+            } finally { uploader.stopAndJoin(); db.close(); client.http.close() }
+        }
+
+    @Test(timeout = 90_000)
+    fun `upload and download, including failures, keep capability URLs out of telemetry, output and error text`() =
+        runContentServerTest(adapter) { server, fixture ->
+            val guard = SecretLeakGuard()
+            val client = Client(server.rpcClient, guard.telemetry)
+            val db = database("leak").also { it.open() }
+            val uploader = RemoteContentUploaderImpl(client.content, db, retryIntervalMillis = 100).observedBy(guard.telemetry)
+            try {
+                uploader.prepare(); uploader.start()
+                val ciphertext = ByteArray(10_000) { (it * 31).toByte() }
+                val reservation = guard.run { client.content.reserveAsset("avatar", "original", ciphertext.size.toLong()) }
+                val capability = reservation.upload!!
+                guard.secret("upload capability URL", capability.url)
+                capability.headers.filter { it.value.length >= 8 }.forEach { guard.secret("upload header ${it.name}", it.value) }
+                guard.run {
+                    uploader.enqueueAsset(reservation, ciphertext, sha256(ciphertext))
+                    uploader.finalized(reservation.assetId, "original")
+                    fetch(client.content, fixture, reservation.assetId, "original")
+                }
+
+                // The transfer failures a caller can see must not carry the URL they were sent to.
+                val resolved = client.content.resolveAsset(reservation.assetId, "original")
+                if ('?' in resolved.url) guard.secret("signed download URL", resolved.url)
+                guard.attempt { client.content.putAsset(capability.copy(url = capability.url + "0"), ciphertext) }
+                guard.attempt { client.content.download(resolved.url + "0") }
+                val legacy = client.content.createContent("image/png")
+                guard.secret("legacy upload URL", legacy.uploadUrl.substringAfter('?', legacy.uploadUrl))
+                guard.attempt { client.content.upload(legacy.uploadUrl + "0", byteArrayOf(1, 2, 3)) }
+
+                guard.assertClean()
             } finally { uploader.stopAndJoin(); db.close(); client.http.close() }
         }
 

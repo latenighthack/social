@@ -9,6 +9,8 @@ kotlin {
 }
 
 dependencies {
+    // SecretLeakGuard captures SocialTelemetry.
+    api(projects.socialObservabilityCore)
     api(libs.coroutines.core)
     api(libs.coroutines.test)
     api(libs.ktbuf.library)
