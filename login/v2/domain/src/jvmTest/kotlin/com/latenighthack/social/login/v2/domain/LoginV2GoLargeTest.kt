@@ -24,6 +24,7 @@ import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.security.MessageDigest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -112,6 +113,23 @@ class LoginV2GoLargeTest {
         // Another route (the synced platform secret) still unlocks.
         val viaSecret = manager(SoftwarePlatform(authenticator, synced))
         assertIs<Authentication.Unlocked>(viaSecret.assertPasskey())
+    }
+
+    // The iOS Google client hands the SDK the raw server nonce, so the token's claim is the raw
+    // nonce (the fake issuer mints exactly that). The hashed form Apple uses must not pass for Google.
+    @Test
+    fun googleAcceptsTheRawNonceClaimAndRefusesTheHashedOne() = goTest {
+        val manager = manager(SoftwarePlatform(authenticator, synced))
+        val hashedNonce = manager.requestSocialNonce()!!
+        val hashedClaim = MessageDigest.getInstance("SHA-256").digest(hashedNonce.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val refused = manager.authenticateSocial(MethodKind.METHOD_KIND_GOOGLE, googleToken("g-hash", hashedClaim), hashedNonce)
+        assertIs<Authentication.Failed>(refused)
+
+        val rawNonce = manager.requestSocialNonce()!!
+        assertIs<Authentication.NeedsBinding>(
+            manager.authenticateSocial(MethodKind.METHOD_KIND_GOOGLE, googleToken("g-raw", rawNonce), rawNonce),
+        )
     }
 
     @Test
