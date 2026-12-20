@@ -13,6 +13,7 @@ import com.latenighthack.social.remotecontent.domain.RemoteContentStorage
 import io.ktor.client.HttpClient
 import io.ktor.server.application.Application
 import kotlin.test.Test
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -35,13 +36,21 @@ class SocialBootstrapTest {
                 kotlin.test.assertFalse(component.account.lifecycle is kotlinx.coroutines.flow.MutableStateFlow<*>)
                 kotlin.test.assertFalse(component.profiles.isLoaded is kotlinx.coroutines.flow.MutableStateFlow<*>)
                 component.lifecycles.forEach { kotlin.test.assertFalse(it.taskHealth is kotlinx.coroutines.flow.MutableStateFlow<*>) }
-                val client = component.startSocial(KeyValueStore(InMemoryKeyValueStoreDelegate()), Version(0, 0, 1))
+                val connectorState = KeyValueStore(InMemoryKeyValueStoreDelegate())
+                var client = component.startSocial(connectorState, Version(0, 0, 1))
                 try {
                     component.account.createAccount()
                     // A new account is Ready once its private room is locked on the server.
                     component.account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
                     component.profiles.createProfile("Example")
                     component.rooms.createGroup("Compiled wiring")
+                    // Sign-out clears the client; the next account runs on a new one.
+                    val (signedOut, next) = component.signOutSocial(connectorState, Version(0, 0, 1))
+                    client = next
+                    assertTrue(signedOut.serverSessionDestroyed)
+                    component.account.createAccount()
+                    component.account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
+                    assertTrue(component.rooms.watchRooms().first().isEmpty())
                 } finally { component.stopSocial(client) }
                 // A closed shared database rejects transactions. Manager and connector shutdown
                 // must leave ownership here, and every contributed lifecycle has been joined.

@@ -10,6 +10,7 @@ import com.latenighthack.lockers.common.v1.LockerKeyspace
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.ConnectorStorage
 import com.latenighthack.lockers.connector.LockersClient
+import com.latenighthack.lockers.connector.LockersClientClearedException
 import com.latenighthack.lockers.server.attachTestServices
 import com.latenighthack.lockers.server.rpcClient
 import com.latenighthack.ktbuf.net.RpcClient
@@ -36,6 +37,7 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -53,7 +55,16 @@ class SignInUseCaseTest {
         override suspend fun stopAndJoin() { calls += "stopAndJoin" }
     }
 
-    private inner class Device(val account: AccountManagerImpl, val lockers: LockersClient) {
+    private inner class Device(
+        val account: AccountManagerImpl,
+        initial: LockersClient,
+        private val newClient: suspend () -> LockersClient,
+    ) {
+        var lockers: LockersClient = initial
+            private set
+
+        /** The host's part of an account switch: the next client on the same storage. */
+        val nextClient: suspend () -> LockersClient = { newClient().also { lockers = it } }
         val loginManager = LoginV2ManagerImpl(login, FakeLoginPlatform(passkeys, synced), KeyValueStore(InMemoryKeyValueStoreDelegate()), login.audience)
         val feature = RecordingLifecycle()
         val signIn = SignInUseCase(loginManager, account, setOf(account, loginManager, feature))
@@ -82,16 +93,21 @@ class SignInUseCaseTest {
     private suspend fun device(rpcClient: RpcClient): Device {
         val account = AccountManagerImpl(KeyValueStore(InMemoryKeyValueStoreDelegate()))
         val keySource = AccountKeySource(account)
-        val lockers = LockersClient.create(
-            rpcClient = rpcClient,
-            database = Database(ConnectorStorage.configuration("login-v2-${Random.nextLong()}", emptyList()), InMemoryStoreDelegate()),
-            keyValueStore = KeyValueStore(InMemoryKeyValueStoreDelegate()),
-            keySource = keySource,
-            appVersion = Version(0, 0, 1),
-            lockKeySource = keySource,
-            readAuthority = keySource,
-        )
-        return Device(account, lockers)
+        // One host database and connector store for the device; each client is built over them.
+        val database = Database(ConnectorStorage.configuration("login-v2-${Random.nextLong()}", emptyList()), InMemoryStoreDelegate())
+        val connectorState = KeyValueStore(InMemoryKeyValueStoreDelegate())
+        val create = suspend {
+            LockersClient.create(
+                rpcClient = rpcClient,
+                database = database,
+                keyValueStore = connectorState,
+                keySource = keySource,
+                appVersion = Version(0, 0, 1),
+                lockKeySource = keySource,
+                readAuthority = keySource,
+            )
+        }
+        return Device(account, create(), create)
     }
 
     @Test(timeout = 60_000)
@@ -104,8 +120,13 @@ class SignInUseCaseTest {
         assertTrue(!mineId.contentEquals(otherId))
 
         val unlocked = assertIs<Authentication.Unlocked>(device.loginManager.verifyPhoneCode("+15555550111", "US", FakeLoginServer.PHONE_CODE))
-        val result = assertIs<SignInResult.SignedIn>(device.signIn.signIn(unlocked, device.lockers))
+        val previous = device.lockers
+        val result = assertIs<SignInResult.SignedIn>(device.signIn.signIn(unlocked, device.lockers, device.nextClient))
         assertTrue(result.switched)
+        // The switch cleared the previous account's client; the managers run on a new one.
+        assertTrue(result.lockers !== previous)
+        assertTrue(result.lockers === device.lockers)
+        assertFailsWith<LockersClientClearedException> { previous.getAllKnownLockers() }
         assertContentEquals(otherId, device.account.exportIdentity().accountId)
         val ready = realTime { device.account.lifecycle.first { it is Lifecycle.Ready && it.accountId.contentEquals(otherId) } }
         assertIs<Lifecycle.Ready>(ready)
@@ -122,8 +143,9 @@ class SignInUseCaseTest {
         val id = device.createWithPhone("+15555550133")
         device.loginManager.forget()
         val unlocked = assertIs<Authentication.Unlocked>(device.loginManager.verifyPhoneCode("+15555550133", "US", FakeLoginServer.PHONE_CODE))
-        val result = assertIs<SignInResult.SignedIn>(device.signIn.signIn(unlocked, device.lockers))
+        val result = assertIs<SignInResult.SignedIn>(device.signIn.signIn(unlocked, device.lockers, device.nextClient))
         assertEquals(false, result.switched)
+        assertTrue(result.lockers === device.lockers)
         assertContentEquals(id, assertIs<State.Unlocked>(device.loginManager.state.value).accountId)
         assertTrue(device.feature.calls.isEmpty())
         device.lockers.close()
@@ -140,18 +162,18 @@ class SignInUseCaseTest {
 
         val fresh = device(server.rpcClient)
         val recover = RecoverWithCodeUseCase(fresh.loginManager, fresh.signIn)
-        val wrong = assertIs<SignInResult.Refused>(recover.recover(code.reversed(), fresh.lockers))
+        val wrong = assertIs<SignInResult.Refused>(recover.recover(code.reversed(), fresh.lockers, fresh.nextClient))
         assertEquals(LoginResult.LOGIN_RESULT_INVALID, wrong.result)
         assertEquals(State.NoAccount, fresh.loginManager.state.value)
 
-        val result = assertIs<SignInResult.SignedIn>(recover.recover(code, fresh.lockers))
+        val result = assertIs<SignInResult.SignedIn>(recover.recover(code, fresh.lockers, fresh.nextClient))
         assertContentEquals(id, result.accountId)
         assertContentEquals(id, fresh.account.exportIdentity().accountId)
         assertContentEquals(id, assertIs<State.Unlocked>(fresh.loginManager.state.value).accountId)
 
         assertEquals(LoginResult.LOGIN_RESULT_OK, RemoveRecoveryCodeUseCase(original.loginManager).remove())
         assertEquals(false, watch.watch().first())
-        assertIs<SignInResult.Refused>(RecoverWithCodeUseCase(original.loginManager, original.signIn).recover(code, original.lockers))
+        assertIs<SignInResult.Refused>(RecoverWithCodeUseCase(original.loginManager, original.signIn).recover(code, original.lockers, original.nextClient))
         original.lockers.close()
         fresh.lockers.close()
     }

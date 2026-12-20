@@ -26,6 +26,16 @@ show the required sequence:
 5. On shutdown, request `stop()` for all lifecycles, then await every `stopAndJoin()`.
 6. Close the connector and cancel the graph scope. Host then closes its HTTP client and database.
 
+Sign-out and account switch replace the client. Before creating the first client, call
+`account.finishInterruptedSignOut(database, connectorState)`: it finishes a sign-out a crash
+interrupted. `account.signOut(lifecycles)` waits for a connection so pending writes flush, stops
+every lifecycle, clears the client of the account's cached lockers, session and journal while the
+key can still sign, then revokes the key. Then create a new `LockersClient` on the same storage and
+start every lifecycle with it (`signOutSocial`). When changes have not reached the server it throws
+`AccountManager.PendingChangesException` and nothing changes; ask the user before calling again with
+`discardPendingChanges = true`. `serverSessionDestroyed == false` means the server keeps the old
+session and its push registration until expiry: rotate the push token.
+
 `start` is idempotent for the same client. Await shutdown before replacing a client. Flow collectors
 belong to their callers; cancel UI collections with the screen lifetime. Local drafts, pending
 messages and uploads belong to the committed account; sign-out immediately withdraws access.
