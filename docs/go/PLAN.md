@@ -95,3 +95,28 @@ open decision for ktcrypto, ktbuf, lockers and social is settled. The consolidat
 `kitkit/docs/go/OPEN-DECISIONS.md`; Social's items are S-a … S-n there. Social builds lockers and
 ktbuf from local checkouts (`go/go.mod` replaces; fh workspace for Kotlin). `ContactsManager.isLoaded`
 is merged (server-confirmed contacts; start a `watchContacts` collector only after it turns true).
+
+## Owner decisions (2026-12-20)
+- S-a: merge go/social → main and tag the Go module `go/vX.Y.Z` (first `go/v0.1.0`) once the hold lifts.
+- S-b recovery: add a user-held recovery code as a new unlock kind (non-custodial). Required before
+  real private mail.
+- S-b/6 compromised account key removing methods: accepted for v1; notify other devices later.
+- S-c login HMAC secret: deployment secret manager plus a sealed offline backup; rotate by version,
+  re-hashing on next login.
+- S-d/S-f: keep for v1 (profile id is the read capability; blocks are client-side). Future design: a
+  public identifier only for connection establishment, then a separate profile per relationship
+  with updates fanned out to it.
+- S-e: no profile-key rotation (per-relationship profiles contain a compromise).
+- S-g rooms Join: fix in Go only: expired code returns INVALID_CODE, an idempotent retry doesn't
+  spend a use, expired codes are deleted lazily.
+- S-h: do NOT release the protoc-gen-kt toString redaction; the generator stays agnostic to
+  content. Keep secrets out of logs at the source instead (don't log these protos / wrap secret
+  bytes in redacting types where they're handled).
+- S-i uploads: bind each upload to a per-upload pseudonym (a client-held secret), not the account.
+- S-j: Social with private data is Go-server only; the Kotlin server stays for existing Fullhouse use.
+- S-k avatars: accepted for v1 as is.
+- S-l: add a connector cache-clear API in Lockers for account switch.
+- S-m: Fullhouse readAuthority waits until Fullhouse moves to the Go server.
+- S-n: Social owns the owner-only keyspace list (keyspace 40 stays in it).
+- Label 8 (Slowpost letters) is frozen.
+- S-o: add Google sign-in on iOS; no Apple sign-in on Android.
