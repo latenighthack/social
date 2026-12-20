@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -274,12 +275,17 @@ func newKey(t *testing.T) key {
 
 func (k key) public() []byte { return elliptic.MarshalCompressed(elliptic.P256(), k.priv.X, k.priv.Y) }
 
-// sign is raw r‖s P-256 over SHA-256(msg).
+// sign is raw r‖s P-256 over SHA-256(msg), normalised to low-S: Go's ecdsa.Sign does not
+// normalise s and the Lockers Go server rejects high-S signatures.
 func (k key) sign(msg []byte) []byte {
 	d := sha256.Sum256(msg)
 	r, s, err := ecdsa.Sign(rand.Reader, k.priv, d[:])
 	if err != nil {
 		panic(err)
+	}
+	n := elliptic.P256().Params().N
+	if s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
+		s = new(big.Int).Sub(n, s)
 	}
 	out := make([]byte, 64)
 	r.FillBytes(out[:32])
