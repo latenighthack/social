@@ -4,6 +4,7 @@ package com.latenighthack.social.login.v2.platform
 
 import com.latenighthack.social.login.v2.platform.LoginPlatform.PasskeyCredential
 import com.latenighthack.social.login.v2.platform.LoginPlatform.SecretStorage
+import com.latenighthack.social.login.v2.platform.LoginPlatform.UserCancelledException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.io.encoding.Base64
@@ -23,6 +24,8 @@ import platform.AuthenticationServices.ASAuthorization
 import platform.AuthenticationServices.ASAuthorizationController
 import platform.AuthenticationServices.ASAuthorizationControllerDelegateProtocol
 import platform.AuthenticationServices.ASAuthorizationControllerPresentationContextProvidingProtocol
+import platform.AuthenticationServices.ASAuthorizationErrorCanceled
+import platform.AuthenticationServices.ASAuthorizationErrorDomain
 import platform.AuthenticationServices.ASAuthorizationPlatformPublicKeyCredentialAssertion
 import platform.AuthenticationServices.ASAuthorizationPlatformPublicKeyCredentialDescriptor
 import platform.AuthenticationServices.ASAuthorizationPlatformPublicKeyCredentialProvider
@@ -211,7 +214,7 @@ class IosLoginPlatform(
             }
 
             override fun authorizationController(controller: ASAuthorizationController, didCompleteWithError: NSError) {
-                continuation.resumeWithException(IllegalStateException("passkey ceremony failed (${didCompleteWithError.code})"))
+                continuation.resumeWithException(passkeyFailure(didCompleteWithError))
             }
 
             override fun presentationAnchorForAuthorizationController(controller: ASAuthorizationController): ASPresentationAnchor =
@@ -241,6 +244,14 @@ class IosLoginPlatform(
         return dictionary
     }
 }
+
+/** [UserCancelledException] for a dismissed sheet, otherwise a plain failure carrying the error code. */
+internal fun passkeyFailure(error: NSError): Exception =
+    if (error.domain == ASAuthorizationErrorDomain && error.code == ASAuthorizationErrorCanceled) {
+        UserCancelledException("the user cancelled the passkey prompt")
+    } else {
+        IllegalStateException("passkey ceremony failed (${error.code})")
+    }
 
 @OptIn(ExperimentalEncodingApi::class)
 private val base64Url = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
