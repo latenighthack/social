@@ -34,8 +34,9 @@ message MethodRecord {
   bytes account_id = 2;
   MethodKind kind = 3;
   // The keyed identifier HMAC-SHA256(identifier key, PAE("social/login/v2/subject", i64(kind), id))
-  // where id is the verified `sub` (APPLE / GOOGLE), the E.164 number (PHONE) or the credential raw
-  // id (PASSKEY). The plaintext identifier is never stored. Never returned, never logged.
+  // where id is the verified `sub` (APPLE / GOOGLE), the E.164 number (PHONE), the credential raw
+  // id (PASSKEY) or the recovery code's lookup id (RECOVERY_CODE). The plaintext identifier is never
+  // stored. Never returned, never logged.
   bytes subject = 4;
   // MethodInfo.label (already redacted).
   string label = 5;
@@ -67,8 +68,9 @@ message PasskeyCredentialRecord {
   repeated string transports = 10;
 }
 
-// One root wrapper. Unique on (account_id, unlock_id). A PASSKEY_PRF wrapper's unlock_id equals its
-// method_id, which makes it one wrapper per credential, and it is deleted with that method.
+// One root wrapper. Unique on (account_id, unlock_id). A PASSKEY_PRF or RECOVERY_CODE wrapper's
+// unlock_id equals its method_id, which makes it one wrapper per credential or code, and it is
+// deleted with that method.
 message WrapperRecord {
   bytes account_id = 1;
   RootWrapper wrapper = 2;

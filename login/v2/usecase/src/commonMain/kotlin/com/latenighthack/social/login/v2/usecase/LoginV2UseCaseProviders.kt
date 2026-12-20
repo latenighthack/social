@@ -14,4 +14,16 @@ interface LoginV2UseCaseProviders {
     @Provides
     fun createLoginAccountUseCase(login: LoginV2Manager, account: AccountManager): CreateLoginAccountUseCase =
         CreateLoginAccountUseCase(login, account)
+
+    @Provides
+    fun createRecoveryCodeUseCase(login: LoginV2Manager): CreateRecoveryCodeUseCase = CreateRecoveryCodeUseCase(login)
+
+    @Provides
+    fun recoverWithCodeUseCase(login: LoginV2Manager, signIn: SignInUseCase): RecoverWithCodeUseCase = RecoverWithCodeUseCase(login, signIn)
+
+    @Provides
+    fun removeRecoveryCodeUseCase(login: LoginV2Manager): RemoveRecoveryCodeUseCase = RemoveRecoveryCodeUseCase(login)
+
+    @Provides
+    fun watchRecoveryCodeUseCase(login: LoginV2Manager): WatchRecoveryCodeUseCase = WatchRecoveryCodeUseCase(login)
 }

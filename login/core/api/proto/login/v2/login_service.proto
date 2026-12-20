@@ -9,12 +9,12 @@ import "common/v1/signing.proto";
 // NON-CUSTODIAL multi-method login. The contract (transcripts, KDFs, state machines, server and
 // client rules) is docs/go/login-v2.md; this file is its wire form.
 //
-// Login proves control of a method (Apple, Google, phone OTP or a passkey) and returns ONLY
+// Login proves control of a method (Apple, Google, phone OTP, a passkey or a recovery code) and returns ONLY
 // ciphertext: the account id, the account's single encrypted keyring and the root wrappers that
 // protect it. The server never receives an account private key, the client root, a key-encryption
-// key, a platform secret or a WebAuthn PRF output, so a successful login cannot decrypt anything on
-// its own. The client unwraps the root locally with a secret only it holds (an OS-protected platform
-// secret or a passkey PRF output).
+// key, a platform secret, a WebAuthn PRF output or a recovery code, so a successful login cannot
+// decrypt anything on its own. The client unwraps the root locally with a secret only it holds (an
+// OS-protected platform secret, a passkey PRF output or the user's recovery code).
 //
 // Login is for enrollment and recovery only. A returning enrolled device already holds its keys and
 // never needs a login refresh to open prepared mail; there are no sessions or bearer tokens here.
@@ -41,6 +41,9 @@ enum MethodKind {
   METHOD_KIND_PHONE = 4;
   // A WebAuthn credential (passkey). Subject = the credential's raw id. One method per credential.
   METHOD_KIND_PASSKEY = 5;
+  // A user-held recovery code. Subject = the code's lookup id (an HKDF output of the code, never the
+  // code itself). At most one per account; set only by SetRecoveryCode, proven by RecoverWithCode.
+  METHOD_KIND_RECOVERY_CODE = 6;
 }
 
 enum LoginResult {
@@ -87,8 +90,8 @@ enum NoncePurpose {
   NONCE_PURPOSE_UNSPECIFIED = 0;
   // Bound into a native Apple / Google auth request and checked against the id token's `nonce`.
   NONCE_PURPOSE_OIDC = 1;
-  // Carried as AccountAuthorization.challenge for ListMethods, RemoveMethod, PutWrappedKeyring and
-  // GetWrappedKeyring.
+  // Carried as AccountAuthorization.challenge for ListMethods, RemoveMethod, PutWrappedKeyring,
+  // GetWrappedKeyring and SetRecoveryCode.
   NONCE_PURPOSE_ACCOUNT_PROOF = 2;
 }
 
@@ -103,6 +106,10 @@ enum UnlockKind {
   // KEK from the WebAuthn PRF output of one passkey credential, evaluated on the fixed protocol PRF
   // input SHA-256("social/login/v2/passkey-prf/v1") (the same for every credential).
   UNLOCK_KIND_PASSKEY_PRF = 2;
+  // KEK from the secret in the user's recovery code (see the doc for the code format and HKDF labels).
+  // unlock_id equals the recovery-code method's method_id; the wrapper is replaced when the code is
+  // regenerated and deleted with the method.
+  UNLOCK_KIND_RECOVERY_CODE = 3;
 }
 
 // The account's ONE encrypted keyring: the account private key plus the separate mailbox, archive
@@ -160,7 +167,8 @@ message MethodInfo {
   bytes method_id = 1;
   MethodKind kind = 2;
   // Redacted, display-only label computed by the server at binding: "•••• 12" (last two digits) for
-  // phone, the provider name for Apple / Google, the registration display name for a passkey.
+  // phone, the provider name for Apple / Google, the registration display name for a passkey,
+  // "Recovery code" for a recovery code.
   string label = 3;
   int64 created_at_millis = 4;
   int64 last_used_at_millis = 5;
@@ -226,8 +234,8 @@ message AccountAuthorization {
   // The 33-byte compressed secp256r1 account public key that signed this payload.
   bytes account_id = 2;
   // A NONCE_PURPOSE_ACCOUNT_PROOF nonce from RequestNonce (single use) for ListMethods, RemoveMethod,
-  // PutWrappedKeyring and GetWrappedKeyring. Empty for CreateAccount and Bind, whose freshness comes
-  // from the bind ticket.
+  // PutWrappedKeyring, GetWrappedKeyring and SetRecoveryCode. Empty for CreateAccount and Bind, whose
+  // freshness comes from the bind ticket.
   string challenge = 3;
   // SHA-256 of the raw bind ticket for CreateAccount and Bind; empty otherwise. The raw ticket is
   // sent beside the authorization and must hash to this value.
@@ -241,6 +249,7 @@ message AccountAuthorization {
     RemoveMethodOperation remove_method = 13;
     PutWrappedKeyringOperation put_wrapped_keyring = 14;
     GetWrappedKeyringOperation get_wrapped_keyring = 15;
+    SetRecoveryCodeOperation set_recovery_code = 16;
   }
 }
 
@@ -283,6 +292,20 @@ message PutWrappedKeyringOperation {
 }
 
 message GetWrappedKeyringOperation {}
+
+// Create the account's recovery code, or replace it (the old code stops working in the same
+// transaction). The client generated the code, showed it to the user once and derived both values
+// below from it; the code itself is never sent.
+message SetRecoveryCodeOperation {
+  // HKDF(code secret, info = PAE("social/login/v2/recovery-code/lookup-id")): 32 bytes. Stored only as
+  // the keyed identifier HMAC. It cannot be used to derive the wrapper's KEK.
+  bytes lookup_id = 1;
+  // The UNLOCK_KIND_RECOVERY_CODE wrapper of the current root generation. Its client-chosen random
+  // unlock_id becomes the recovery-code method's method_id. Never logged.
+  RootWrapper wrapper = 2;
+  // Must equal the stored keyring revision (the wrapper was made against it).
+  int64 expected_revision = 3;
+}
 
 // ---- RPC messages ----------------------------------------------------------------------------------
 
@@ -385,7 +408,7 @@ message FinishPasskeyAssertionRequest {
   string credential_json = 2;
 }
 
-// The result of proving a method (social, phone or passkey assertion / registration).
+// The result of proving a method (social, phone, passkey assertion / registration or recovery code).
 message AuthenticateResponse {
   LoginResult result = 1;
   // NEEDS_BINDING, and phone OK: 32 random bytes authorizing one CreateAccount or Bind of the
@@ -443,6 +466,7 @@ message ListMethodsResponse {
   int64 keyring_revision = 3;
   int32 platform_secret_wrappers = 4;
   int32 passkey_prf_wrappers = 5;
+  int32 recovery_code_wrappers = 6;
 }
 
 message RemoveMethodRequest {
@@ -473,6 +497,22 @@ message GetWrappedKeyringRequest {
 message GetWrappedKeyringResponse {
   LoginResult result = 1;
   WrappedKeyring keyring = 2;
+}
+
+message SetRecoveryCodeRequest {
+  // SignedContent(label 7) over AccountAuthorization{ set_recovery_code, challenge }.
+  com.latenighthack.social.common.v1.SignedContent authorization = 1;
+}
+
+message SetRecoveryCodeResponse {
+  LoginResult result = 1;
+  // OK: the account's recovery-code method (its method_id is the wrapper's unlock_id).
+  MethodInfo method = 2;
+}
+
+message RecoverWithCodeRequest {
+  // The 32-byte lookup id derived from the user's recovery code. Never logged.
+  bytes lookup_id = 1;
 }
 
 service Login {
@@ -507,4 +547,10 @@ service Login {
   rpc RemoveMethod(RemoveMethodRequest) returns (RemoveMethodResponse);
   rpc PutWrappedKeyring(PutWrappedKeyringRequest) returns (PutWrappedKeyringResponse);
   rpc GetWrappedKeyring(GetWrappedKeyringRequest) returns (GetWrappedKeyringResponse);
+
+  // Recovery code. Set (create or replace) is account-key-signed with a fresh nonce; it is removed
+  // with RemoveMethod. Recover needs only the code's lookup id and returns the account's ciphertext
+  // (OK) or INVALID for anything else, so a wrong code and an unknown one are indistinguishable.
+  rpc SetRecoveryCode(SetRecoveryCodeRequest) returns (SetRecoveryCodeResponse);
+  rpc RecoverWithCode(RecoverWithCodeRequest) returns (AuthenticateResponse);
 }

@@ -1,6 +1,6 @@
 // Package login is the Go login.v2 server (docs/go/login-v2.md): a non-custodial, multi-method
 // login composed into the Lockers host as the `login` extension. Login proves control of an Apple,
-// Google, phone or passkey method and returns only ciphertext (the account's one encrypted keyring
+// Google, phone, passkey or recovery-code method and returns only ciphertext (the account's one encrypted keyring
 // and its root wrappers). The server never holds anything that decrypts anything.
 //
 // Every RPC runs in host transactions on the shared database; uniqueness rules are SQL
@@ -104,8 +104,22 @@ func (e *Extension) Migrations() []host.Migration {
 			host.SQLite:   schema("BLOB", "INTEGER"),
 			host.Postgres: schema("BYTEA", "BIGINT"),
 		},
+	}, {
+		Version: 2,
+		Name:    "login_v2_recovery_code",
+		SQL: map[host.Dialect]string{
+			host.SQLite:   recoveryCodeSchema,
+			host.Postgres: recoveryCodeSchema,
+		},
 	}}
 }
+
+// recoveryCodeSchema makes "at most one recovery code per account" a database rule (docs/go/
+// login-v2.md §5.12): a partial unique index over the account's METHOD_KIND_RECOVERY_CODE (6)
+// methods. Its lookup id is an ordinary (kind, subject) row, so login_methods_kind_subject already
+// makes each lookup id belong to one account. Both dialects accept the same statement.
+const recoveryCodeSchema = `
+CREATE UNIQUE INDEX login_methods_one_recovery_code ON login_methods(account_id) WHERE kind = 6;`
 
 // schema is the login.v2 store (docs/go/login-v2.md §6). The UNIQUE / PRIMARY KEY constraints are
 // the authority for "one subject, one account", "one wrapper per (account, unlock id)" and "one

@@ -3,6 +3,7 @@
 
 package com.latenighthack.social.login.v2.domain
 
+import com.latenighthack.ktcrypto.AESSymmetricKey
 import com.latenighthack.ktcrypto.RNG
 import com.latenighthack.ktcrypto.SHA256
 import com.latenighthack.ktcrypto.Secp256r1KeyPair
@@ -39,10 +40,13 @@ import com.latenighthack.social.login.v2.MethodKind
 import com.latenighthack.social.login.v2.NoncePurpose
 import com.latenighthack.social.login.v2.PutWrappedKeyringOperation
 import com.latenighthack.social.login.v2.PutWrappedKeyringRequest
+import com.latenighthack.social.login.v2.RecoverWithCodeRequest
 import com.latenighthack.social.login.v2.RemoveMethodOperation
 import com.latenighthack.social.login.v2.RemoveMethodRequest
 import com.latenighthack.social.login.v2.RequestNonceRequest
 import com.latenighthack.social.login.v2.RootWrapper
+import com.latenighthack.social.login.v2.SetRecoveryCodeOperation
+import com.latenighthack.social.login.v2.SetRecoveryCodeRequest
 import com.latenighthack.social.login.v2.StartPhoneCodeRequest
 import com.latenighthack.social.login.v2.UnlockKind
 import com.latenighthack.social.login.v2.VerifyPhoneCodeRequest
@@ -51,6 +55,7 @@ import com.latenighthack.social.login.v2.domain.LoginV2Manager.Authentication
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.BindTicket
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Enrollment
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.KeyringResult
+import com.latenighthack.social.login.v2.domain.LoginV2Manager.RecoveryCodeResult
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.State
 import com.latenighthack.social.login.v2.fromByteArray
 import com.latenighthack.social.login.v2.platform.LoginPlatform
@@ -146,6 +151,16 @@ class LoginV2ManagerImpl(
         return authenticated(response, credential.prf)
     }
 
+    override suspend fun recoverWithCode(code: String): Authentication {
+        val secret = decodeRecoveryCode(code) ?: return Authentication.Failed(LoginResult.LOGIN_RESULT_INVALID)
+        try {
+            val response = login.recoverWithCode(RecoverWithCodeRequest(lookupId = recoveryLookupId(secret)))
+            return authenticated(response, prf = null, recovery = secret)
+        } finally {
+            secret.fill(0)
+        }
+    }
+
     override suspend fun adopt(unlocked: Authentication.Unlocked) = mutex.withLock {
         val current = session?.accountId ?: (mutableState.value as? State.Locked)?.accountId
         check(current == null || current.contentEquals(unlocked.accountId)) { "another account is enrolled on this device" }
@@ -224,19 +239,66 @@ class LoginV2ManagerImpl(
         login.listMethods(ListMethodsRequest(authorization = authorization))
     }
 
+    override suspend fun createRecoveryCode(): RecoveryCodeResult = mutex.withLock {
+        var current = checkNotNull(session) { "creating a recovery code needs an unlocked account" }
+        val secret = RNG.randomBytes(RECOVERY_SECRET_SIZE)
+        try {
+            val lookupId = recoveryLookupId(secret)
+            val unlockId = RNG.randomBytes(ID_SIZE)
+            repeat(CAS_ATTEMPTS) {
+                val kek = recoveryCodeKek(secret, current.accountId, unlockId, current.rootGeneration)
+                val wrapper = wrapRoot(kek, current.accountId, unlockId, UnlockKind.UNLOCK_KIND_RECOVERY_CODE, current.rootGeneration, current.root)
+                val operation = SetRecoveryCodeOperation(lookupId = lookupId, wrapper = wrapper, expectedRevision = current.revision)
+                val authorization = authorize(current, AccountAuthorization.OneOfOperation.setRecoveryCode(operation))
+                    ?: return@withLock RecoveryCodeResult.Failed(LoginResult.LOGIN_RESULT_INVALID)
+                val response = login.setRecoveryCode(SetRecoveryCodeRequest(authorization = authorization))
+                val method = response.method
+                when {
+                    response.result == LoginResult.LOGIN_RESULT_OK && method != null -> {
+                        // The server dropped the previous code's wrapper in the same write.
+                        val kept = current.wrapped.wrappers.filterNot { it.kind == UnlockKind.UNLOCK_KIND_RECOVERY_CODE }
+                        commit(current.withWrappers(kept + wrapper, replace = true))
+                        return@withLock RecoveryCodeResult.Created(encodeRecoveryCode(secret), method)
+                    }
+                    response.result == LoginResult.LOGIN_RESULT_REVISION_CONFLICT ->
+                        current = refresh() ?: return@withLock RecoveryCodeResult.Failed(response.result)
+                    else -> return@withLock RecoveryCodeResult.Failed(response.result)
+                }
+            }
+            RecoveryCodeResult.Failed(LoginResult.LOGIN_RESULT_REVISION_CONFLICT)
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    override suspend fun removeRecoveryCode(): LoginResult = mutex.withLock {
+        val current = checkNotNull(session) { "removing the recovery code needs an unlocked account" }
+        val authorization = authorize(current, AccountAuthorization.OneOfOperation.listMethods(ListMethodsOperation()))
+            ?: return@withLock LoginResult.LOGIN_RESULT_INVALID
+        val listed = login.listMethods(ListMethodsRequest(authorization = authorization))
+        if (listed.result != LoginResult.LOGIN_RESULT_OK) return@withLock listed.result
+        val method = listed.methods.firstOrNull { it.kind == MethodKind.METHOD_KIND_RECOVERY_CODE }
+            ?: return@withLock LoginResult.LOGIN_RESULT_NOT_FOUND
+        remove(current, method.methodId)
+    }
+
     override suspend fun removeMethod(methodId: ByteArray): LoginResult = mutex.withLock {
-        val current = checkNotNull(session) { "removing a method needs an unlocked account" }
+        remove(checkNotNull(session) { "removing a method needs an unlocked account" }, methodId)
+    }
+
+    /** RemoveMethod, refused locally when [methodId]'s wrapper is the last route that unwraps the root here. */
+    private suspend fun remove(current: Session, methodId: ByteArray): LoginResult {
         val routes = current.wrapped.wrappers.filter { it.rootGeneration == current.rootGeneration }
         if (routes.any { it.unlockId.contentEquals(methodId) } && !unlocksWithout(current, methodId)) {
-            return@withLock LoginResult.LOGIN_RESULT_LAST_UNLOCK_ROUTE
+            return LoginResult.LOGIN_RESULT_LAST_UNLOCK_ROUTE
         }
         val authorization = authorize(current, AccountAuthorization.OneOfOperation.removeMethod(RemoveMethodOperation(methodId = methodId)))
-            ?: return@withLock LoginResult.LOGIN_RESULT_INVALID
+            ?: return LoginResult.LOGIN_RESULT_INVALID
         val result = login.removeMethod(RemoveMethodRequest(authorization = authorization)).result
         if (result == LoginResult.LOGIN_RESULT_OK) {
             commit(current.withWrappers(current.wrapped.wrappers.filterNot { it.unlockId.contentEquals(methodId) }, replace = true))
         }
-        result
+        return result
     }
 
     override suspend fun getKeyring(): KeyringResult = mutex.withLock {
@@ -280,8 +342,11 @@ class LoginV2ManagerImpl(
 
     // --- authentication -------------------------------------------------------------------------
 
-    /** Map a proof's response, unwrapping locally on OK. [prf] is wiped unless a ticket keeps it. */
-    private suspend fun authenticated(response: AuthenticateResponse, prf: PrfOutput?): Authentication {
+    /**
+     * Map a proof's response, unwrapping locally on OK. [prf] is wiped unless a ticket keeps it;
+     * [recovery] (a recovery code's secret) is the caller's to wipe.
+     */
+    private suspend fun authenticated(response: AuthenticateResponse, prf: PrfOutput?, recovery: ByteArray? = null): Authentication {
         val method = response.method
         val wrapped = response.keyring
         return when {
@@ -291,7 +356,7 @@ class LoginV2ManagerImpl(
             response.result == LoginResult.LOGIN_RESULT_OK && method != null && wrapped?.keyring != null -> try {
                 val ticket = response.bindTicket.takeIf { it.isNotEmpty() }?.let { BindTicket(it, method, null, wrapped.accountId) }
                 if (isRollback(wrapped)) return Authentication.Failed(LoginResult.LOGIN_RESULT_INVALID)
-                val opened = unlock(wrapped, prf, method)
+                val opened = unlock(wrapped, prf, method, recovery)
                 if (opened == null) Authentication.Locked(wrapped.accountId, method, ticket)
                 else Authentication.Unlocked(wrapped.accountId, method, ticket, opened)
             } finally {
@@ -313,27 +378,37 @@ class LoginV2ManagerImpl(
 
     /**
      * Try every current-generation wrapper this device can open: platform secrets found by their hint,
-     * and the proven passkey's PRF wrapper. Null when nothing unwraps (a locked account).
+     * the proven passkey's PRF wrapper, and the recovery-code wrapper when [recovery] (the code's
+     * secret) is given. Null when nothing unwraps (a locked account).
      */
-    private suspend fun unlock(wrapped: WrappedKeyring, prf: PrfOutput?, passkey: MethodInfo?): Session? {
+    private suspend fun unlock(wrapped: WrappedKeyring, prf: PrfOutput?, passkey: MethodInfo?, recovery: ByteArray? = null): Session? {
         val envelope = wrapped.keyring ?: return null
         for (wrapper in wrapped.wrappers.filter { it.rootGeneration == envelope.rootGeneration }) {
-            val kek = when (wrapper.kind) {
-                UnlockKind.UNLOCK_KIND_PLATFORM_SECRET -> {
-                    val secret = platform.readSecret(platformSecretName(wrapper.kekHint)) ?: continue
-                    platformSecretKek(secret, wrapped.accountId, wrapper.unlockId, wrapper.rootGeneration).also { secret.fill(0) }
-                }
-                UnlockKind.UNLOCK_KIND_PASSKEY_PRF -> {
-                    val credentialId = passkey?.passkey?.credentialId
-                    if (prf == null || credentialId == null || !wrapper.unlockId.contentEquals(passkey.methodId)) continue
-                    passkeyPrfKek(prf, wrapped.accountId, credentialId, wrapper.unlockId, wrapper.rootGeneration)
-                }
-                else -> continue
-            }
+            val kek = kek(wrapped.accountId, wrapper, prf, passkey, recovery) ?: continue
             val root = unwrapRoot(kek, wrapped.accountId, wrapper) ?: continue
             open(wrapped, root)?.let { return it }
         }
         return null
+    }
+
+    /** The KEK for [wrapper] from what this device holds, or null if it holds nothing for that route. */
+    private suspend fun kek(
+        accountId: ByteArray,
+        wrapper: RootWrapper,
+        prf: PrfOutput?,
+        passkey: MethodInfo?,
+        recovery: ByteArray?,
+    ): AESSymmetricKey? = when (wrapper.kind) {
+        UnlockKind.UNLOCK_KIND_PLATFORM_SECRET -> platform.readSecret(platformSecretName(wrapper.kekHint))?.let { secret ->
+            platformSecretKek(secret, accountId, wrapper.unlockId, wrapper.rootGeneration).also { secret.fill(0) }
+        }
+        UnlockKind.UNLOCK_KIND_PASSKEY_PRF -> {
+            val credentialId = passkey?.passkey?.credentialId
+            if (prf == null || credentialId == null || !wrapper.unlockId.contentEquals(passkey.methodId)) null
+            else passkeyPrfKek(prf, accountId, credentialId, wrapper.unlockId, wrapper.rootGeneration)
+        }
+        UnlockKind.UNLOCK_KIND_RECOVERY_CODE -> recovery?.let { recoveryCodeKek(it, accountId, wrapper.unlockId, wrapper.rootGeneration) }
+        else -> null
     }
 
     /** Open [wrapped]'s keyring with [root], and check that its account key really is the account's. */
@@ -467,11 +542,14 @@ class LoginV2ManagerImpl(
     private fun publish(opened: Session?, stored: WrappedKeyring?) {
         session = opened
         mutableState.value = when {
-            opened != null -> State.Unlocked(opened.accountId, opened.revision, opened.keyring)
+            opened != null -> State.Unlocked(opened.accountId, opened.revision, opened.keyring, hasRecoveryCode(opened))
             stored != null -> State.Locked(stored.accountId)
             else -> State.NoAccount
         }
     }
+
+    private fun hasRecoveryCode(opened: Session) =
+        opened.wrapped.wrappers.any { it.kind == UnlockKind.UNLOCK_KIND_RECOVERY_CODE && it.rootGeneration == opened.rootGeneration }
 
     /** The root in device-only storage: root generation (8 bytes) ‖ root. */
     private suspend fun saveRoot(opened: Session) {

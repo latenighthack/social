@@ -2,6 +2,7 @@ package com.latenighthack.social.login.v2.usecase
 
 import com.latenighthack.lockers.connector.LockersClient
 import com.latenighthack.social.account.domain.AccountManager
+import com.latenighthack.social.login.v2.LoginResult
 import com.latenighthack.social.login.v2.domain.LoginV2Manager
 import com.latenighthack.social.login.v2.domain.LoginV2Manager.Authentication
 import com.latenighthack.social.runtime.DomainLifecycle
@@ -53,4 +54,7 @@ sealed interface SignInResult {
     class SignedIn(val accountId: ByteArray, val switched: Boolean) : SignInResult
 
     class Failed(val message: String) : SignInResult
+
+    /** The proof was refused ([result]) before anything changed on this device. */
+    class Refused(val result: LoginResult) : SignInResult
 }

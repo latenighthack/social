@@ -1,7 +1,9 @@
 package com.latenighthack.social.login.v2.domain
 
+import com.latenighthack.ktcrypto.RNG
 import com.latenighthack.ktcrypto.SHA256
 import com.latenighthack.ktcrypto.digest
+import com.latenighthack.ktcrypto.randomBytes
 import com.latenighthack.social.login.v2.Keyring
 import com.latenighthack.social.login.v2.KeyringEnvelope
 import com.latenighthack.social.login.v2.RootWrapper
@@ -11,6 +13,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
@@ -65,6 +68,43 @@ class LoginV2CryptoTest {
         assertContentEquals(root, unwrapRoot(kek, accountId, wrapper))
         // The KEK binds the credential: another credential id derives a key that opens nothing.
         assertNull(unwrapRoot(passkeyPrfKek(PrfOutput(prf), accountId, ByteArray(20), methodId, 1), accountId, wrapper))
+    }
+
+    @Test
+    fun recoveryCodeVectors() = runTest {
+        val secret = ByteArray(16) { it.toByte() }
+        assertEquals("000G-40R4-0M30-E209-185G-R38E-1W22", encodeRecoveryCode(secret))
+        assertEquals("495215b45f0532cd87f61db1f6c179337e8b9e37ea38e7522bb30e8d731d66c7", recoveryLookupId(secret).hex())
+        val wrapper = RootWrapper(
+            unlockId = unlockId, kind = UnlockKind.UNLOCK_KIND_RECOVERY_CODE, rootGeneration = 1, formatVersion = 1,
+            ciphertext = RECOVERY_WRAPPER.unhex(),
+        )
+        assertContentEquals(root, unwrapRoot(recoveryCodeKek(secret, accountId, unlockId, 1), accountId, wrapper))
+        // Neither the lookup id the server sees nor another code opens it.
+        assertNull(unwrapRoot(recoveryCodeKek(recoveryLookupId(secret), accountId, unlockId, 1), accountId, wrapper))
+        assertNull(unwrapRoot(recoveryCodeKek(ByteArray(16), accountId, unlockId, 1), accountId, wrapper))
+    }
+
+    @Test
+    fun recoveryCodeParsing() = runTest {
+        val secret = ByteArray(16) { it.toByte() }
+        for (typed in listOf("000G-40R4-0M30-E209-185G-R38E-1W22", "000g40r40m30e209185gr38e1w22", " OOOG 4OR4 OM3O E2O9 i85G R38E lW22 ")) {
+            assertContentEquals(secret, decodeRecoveryCode(typed), typed)
+        }
+        assertNull(decodeRecoveryCode("000G-40R4-0M30-E209-185G-R38E-1W23"), "checksum")
+        assertNull(decodeRecoveryCode("100G-40R4-0M30-E209-185G-R38E-1W22"), "typo in the secret")
+        assertNull(decodeRecoveryCode("000G-40R4-0M30-E209-185G-R38E-1W2"), "short")
+        assertNull(decodeRecoveryCode("000G-40R4-0M30-E209-185G-R38E-1W222"), "long")
+        assertNull(decodeRecoveryCode("000G-40R4-0M30-E209-185G-R38U-1W22"), "U is not a symbol")
+        assertNull(decodeRecoveryCode("000G-40R4-0M30-E209-185G-R38E-1X22"), "the secret's padding bits are not zero")
+        assertNull(decodeRecoveryCode(""))
+        repeat(32) {
+            val random = RNG.randomBytes(RECOVERY_SECRET_SIZE)
+            val code = encodeRecoveryCode(random)
+            assertEquals(34, code.length)
+            assertContentEquals(random, decodeRecoveryCode(code))
+        }
+        assertNotEquals(recoveryLookupId(secret).hex(), recoveryLookupId(ByteArray(16)).hex())
     }
 
     @Test
@@ -132,6 +172,8 @@ class LoginV2CryptoTest {
             "c8c9cacbcccdcecfd0d1d2d341b8a75d85d3253845dab0734b0cad5c28fc61ba0ca752be84e79a6229dd4bb1492d4ba67d829ed4eead638760515ebc"
         const val PASSKEY_WRAPPER =
             "c8c9cacbcccdcecfd0d1d2d36ed5a322b31d12af1138320a5d723b7fe4d5b2f6b19c79a7d986ce851f6261bd21d3e08908cdd000ccc966047a5c5f71"
+        const val RECOVERY_WRAPPER =
+            "c8c9cacbcccdcecfd0d1d2d3bdba0e324df647230282ff4f26841d833becff3c727e0fb927362a8f5dc10417de2298430203eb2bc026ea761eda6ff1"
         const val KEYRING_ENVELOPE =
             "c8c9cacbcccdcecfd0d1d2d32e6a0856c6952b3f5df185ca13de2d0602aa23959a9efda9d60b21418944f66e52126ff14a86af195ce8cb47267c28058e1c"
     }
