@@ -474,8 +474,7 @@
       ],
       "signed_content_hex": "0a0e6e6567617469766520636173657312550a109142e5e27ff5414b77e663797b71bdaf12416321a4604bacc81490fed3efd1ef671221ce4a792d7283fb43da2201714d192a180874bdcf8854ffc487cd0a24f702bce72fbb787c58c5c32a5a32a1191ef43400",
       "expect": false,
-      "note": "Kotlin ignores trailing signature bytes; Go requires exactly 64",
-      "kotlin_accepts": true
+      "note": "Kotlin (ktcrypto 0.1.1+) and Go both require exactly 64 bytes"
     },
     {
       "name": "no_signatures",
