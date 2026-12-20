@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/latenighthack/lockers/go/lockers"
 	"github.com/latenighthack/lockers/go/lockerstest"
 	roomsv1 "github.com/latenighthack/social/go/gen/rooms/v1"
 	"github.com/latenighthack/social/go/internal/devhost"
@@ -27,7 +29,6 @@ const apiBase = "/api/com.latenighthack.social.rooms.v1.Join/"
 var (
 	ok         = roomsv1.JoinResult_JOIN_RESULT_OK
 	invalid    = roomsv1.JoinResult_JOIN_RESULT_INVALID_CODE
-	expiredR   = roomsv1.JoinResult_JOIN_RESULT_EXPIRED
 	exhausted  = roomsv1.JoinResult_JOIN_RESULT_EXHAUSTED
 	notAllowed = roomsv1.JoinResult_JOIN_RESULT_NOT_ALLOWED
 	unauth     = roomsv1.JoinResult_JOIN_RESULT_UNAUTHORIZED
@@ -103,7 +104,11 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := lockerstest.Start(t, lockerstest.WithExtension(ext))
+	opts := []lockerstest.Option{lockerstest.WithExtension(ext)}
+	if storage != nil {
+		opts = append(opts, lockerstest.WithConfig(func(c *lockers.Config) { storage(t, c) }))
+	}
+	srv := lockerstest.Start(t, opts...)
 	return &env{client: client{t, srv.URL}, ext: ext, clock: srv.Clock}
 }
 
@@ -217,18 +222,19 @@ func TestJoinServiceIntegration(t *testing.T) {
 		if got := e.join(code, prof).Result; got != ok {
 			t.Fatal(got)
 		}
-		if got := e.join(code, prof).Result; got != exhausted {
+		_, second := newProfile(t)
+		if got := e.join(code, second).Result; got != exhausted {
 			t.Fatal(got)
 		}
 	})
 
-	t.Run("an expired code is rejected", func(t *testing.T) {
+	t.Run("an expired code is rejected as an invalid code", func(t *testing.T) {
 		e := newEnv(t)
 		r := newRoom(t)
 		_, prof := newProfile(t)
 		code := e.mint(r, &roomsv1.CodePolicy{ExpiryMillis: 1}) // epoch 1ms, far in the past
 		res := e.join(code, prof)
-		if res.Result != expiredR || res.SealedInvite != nil {
+		if res.Result != invalid || res.SealedInvite != nil {
 			t.Fatalf("%v", res)
 		}
 	})
@@ -325,7 +331,11 @@ func TestDurableInviteCodeStore(t *testing.T) {
 		if got := c2.join(code, prof).Result; got != ok {
 			t.Fatalf("after restart: %v", got)
 		}
-		if got := c2.join(code, prof).Result; got != exhausted {
+		if got := c2.join(code, prof).Result; got != ok {
+			t.Fatalf("retry after restart: %v", got)
+		}
+		_, second := newProfile(t)
+		if got := c2.join(code, second).Result; got != exhausted {
 			t.Fatalf("second use: %v", got)
 		}
 	})
@@ -341,10 +351,11 @@ func TestDurableInviteCodeStore(t *testing.T) {
 		var wg sync.WaitGroup
 		var oks atomic.Int32
 		for _, c := range []client{a, b} {
+			_, joiner := newProfile(t) // different joiners: a repeat joiner would be a retry
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if c.join(code, prof).Result == ok {
+				if c.join(code, joiner).Result == ok {
 					oks.Add(1)
 				}
 			}()
@@ -378,21 +389,6 @@ func TestDurableInviteCodeStore(t *testing.T) {
 // ---- behaviours pinned from the Kotlin implementation ----
 
 func TestRedemptionSemantics(t *testing.T) {
-	t.Run("the same joiner retrying spends another use, as in Kotlin", func(t *testing.T) {
-		e := newEnv(t)
-		r := newRoom(t)
-		_, prof := newProfile(t)
-		code := e.mint(r, &roomsv1.CodePolicy{MaxUses: 2})
-		for i, want := range []roomsv1.JoinResult{ok, ok, exhausted} {
-			if got := e.join(code, prof).Result; got != want {
-				t.Fatalf("join %d: %v want %v", i, got, want)
-			}
-		}
-		if n := e.sql(`SELECT COUNT(*) FROM rooms_invite_code_uses`).int(t); n != 2 {
-			t.Fatalf("ledger rows %d", n)
-		}
-	})
-
 	t.Run("a malformed profile key is rejected without burning a use", func(t *testing.T) {
 		e := newEnv(t)
 		r := newRoom(t)
@@ -430,7 +426,8 @@ func TestRedemptionSemantics(t *testing.T) {
 		if got := e.join(code, []byte{1}).Result; got != notAllowed {
 			t.Fatalf("bad key on exhausted code: %v", got)
 		}
-		if got := e.join(code, prof).Result; got != exhausted {
+		_, other := newProfile(t)
+		if got := e.join(code, other).Result; got != exhausted {
 			t.Fatal(got)
 		}
 	})
@@ -470,8 +467,8 @@ func TestRedemptionSemantics(t *testing.T) {
 		if got := e.join(code, prof).Result; got != ok {
 			t.Fatal(got)
 		}
-		e.clock.Advance(time.Millisecond) // now == expiry: expired (expiry <= now)
-		if got := e.join(code, prof).Result; got != expiredR {
+		e.clock.Advance(time.Millisecond) // now == expiry: expired (expiry <= now), reads as unknown
+		if got := e.join(code, prof).Result; got != invalid {
 			t.Fatal(got)
 		}
 		if p := e.clock.Pending(); p != 0 {
@@ -611,8 +608,13 @@ func TestConfig(t *testing.T) {
 		t.Fatal("empty env produced config")
 	}
 	ms := (&Extension{}).Migrations()
-	if len(ms) != 1 || ms[0].SQL[host.SQLite] == "" || ms[0].SQL[host.Postgres] == "" {
-		t.Fatal("migrations must cover sqlite and postgres")
+	if len(ms) != 2 {
+		t.Fatalf("migrations: %d", len(ms))
+	}
+	for _, m := range ms {
+		if m.SQL[host.SQLite] == "" || m.SQL[host.Postgres] == "" {
+			t.Fatal("migrations must cover sqlite and postgres")
+		}
 	}
 }
 
@@ -621,11 +623,11 @@ func TestConfig(t *testing.T) {
 func TestConcurrentJoinsAdmitExactlyMaxUses(t *testing.T) {
 	for _, tc := range []struct{ n, k int }{{40, 5}, {16, 1}, {10, 10}, {8, 20}} {
 		e := newEnv(t)
-		_, prof := newProfile(t)
 		code := e.mint(newRoom(t), &roomsv1.CodePolicy{MaxUses: int64(tc.k)})
 		var wg sync.WaitGroup
 		var admitted, spent atomic.Int32
 		for range tc.n {
+			_, prof := newProfile(t) // one joiner each: a repeat joiner is a retry and spends nothing
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -652,42 +654,224 @@ func TestConcurrentJoinsAdmitExactlyMaxUses(t *testing.T) {
 
 func TestRevokeRacingJoin(t *testing.T) {
 	for i := range 25 {
+		// A subtest per iteration releases each host (and its database connections) before the next.
+		t.Run(fmt.Sprint(i), func(t *testing.T) { revokeRacingJoin(t, i) })
+	}
+}
+
+func revokeRacingJoin(t *testing.T, i int) {
+	e := newEnv(t)
+	r := newRoom(t)
+	_, prof := newProfile(t)
+	code := e.mint(r, &roomsv1.CodePolicy{MaxUses: 100})
+	const joiners = 8
+	results := make(chan roomsv1.JoinResult, joiners)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range joiners {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			results <- e.join(code, prof).Result
+		}()
+	}
+	var revoked roomsv1.JoinResult
+	wg.Add(1)
+	go func() { defer wg.Done(); <-start; revoked = e.revoke(code, r.priv) }()
+	close(start)
+	wg.Wait()
+	close(results)
+	if revoked != ok {
+		t.Fatalf("iter %d: revoke %v", i, revoked)
+	}
+	for res := range results {
+		if res != ok && res != invalid {
+			t.Fatalf("iter %d: join %v", i, res)
+		}
+	}
+	// Once revoke has returned, no join may succeed.
+	if got := e.join(code, prof).Result; got != invalid {
+		t.Fatalf("iter %d: join after revoke %v", i, got)
+	}
+	if n := e.sql(`SELECT COUNT(*) FROM rooms_invite_codes`).int(t) + e.sql(`SELECT COUNT(*) FROM rooms_invite_code_uses`).int(t); n != 0 {
+		t.Fatalf("iter %d: rows left %d", i, n)
+	}
+}
+
+// ---- retries and lazy expiry (owner decisions of 2026-12-20; Go only, Kotlin differs) ----
+
+func (e *env) ledger(t testing.TB) int64 {
+	t.Helper()
+	return e.sql(`SELECT COUNT(*) FROM rooms_invite_code_uses`).int(t)
+}
+
+func (e *env) codes(t testing.TB) int64 {
+	t.Helper()
+	return e.sql(`SELECT COUNT(*) FROM rooms_invite_codes`).int(t)
+}
+
+// The join request has no request id; the invitee profile id (the member identity) keys a retry.
+func TestInviteeRetries(t *testing.T) {
+	t.Run("a retry by the same profile does not spend another use", func(t *testing.T) {
 		e := newEnv(t)
+		privA, a := newProfile(t)
+		_, b := newProfile(t)
+		code := e.mint(newRoom(t), &roomsv1.CodePolicy{MaxUses: 2})
+		first := e.join(code, a)
+		retry := e.join(code, a)
+		if first.Result != ok || retry.Result != ok {
+			t.Fatalf("%v %v", first.Result, retry.Result)
+		}
+		if e.ledger(t) != 1 {
+			t.Fatalf("ledger rows %d", e.ledger(t))
+		}
+		// The retry gets a usable grant for the same room.
+		payload, err := unseal(privA, retry.SealedInvite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv := &roomsv1.Invite{}
+		if err := proto.Unmarshal(payload, inv); err != nil || len(inv.GroupPrivateKey) == 0 {
+			t.Fatalf("%v %v", inv, err)
+		}
+		// The second use is still available to a different profile, then the code is spent.
+		if got := e.join(code, b).Result; got != ok {
+			t.Fatal(got)
+		}
+		_, c := newProfile(t)
+		if got := e.join(code, c).Result; got != exhausted {
+			t.Fatal(got)
+		}
+	})
+
+	t.Run("a retry after the last use is spent still succeeds", func(t *testing.T) {
+		e := newEnv(t)
+		_, a := newProfile(t)
+		_, other := newProfile(t)
+		code := e.mint(newRoom(t), &roomsv1.CodePolicy{MaxUses: 1})
+		if got := e.join(code, a).Result; got != ok {
+			t.Fatal(got)
+		}
+		if got := e.join(code, a).Result; got != ok {
+			t.Fatalf("retry of the spending join: %v", got)
+		}
+		if got := e.join(code, other).Result; got != exhausted {
+			t.Fatalf("another profile: %v", got)
+		}
+		if e.ledger(t) != 1 {
+			t.Fatalf("ledger rows %d", e.ledger(t))
+		}
+	})
+
+	t.Run("retries are per code", func(t *testing.T) {
+		e := newEnv(t)
+		_, a := newProfile(t)
 		r := newRoom(t)
-		_, prof := newProfile(t)
-		code := e.mint(r, &roomsv1.CodePolicy{MaxUses: 100})
-		const joiners = 8
-		results := make(chan roomsv1.JoinResult, joiners)
-		start := make(chan struct{})
+		one, two := e.mint(r, &roomsv1.CodePolicy{MaxUses: 1}), e.mint(r, &roomsv1.CodePolicy{MaxUses: 1})
+		e.join(one, a)
+		if got := e.join(two, a).Result; got != ok {
+			t.Fatal(got)
+		}
+		if e.ledger(t) != 2 {
+			t.Fatalf("ledger rows %d", e.ledger(t))
+		}
+	})
+
+	t.Run("the ledger does not hold the profile id", func(t *testing.T) {
+		e := newEnv(t)
+		_, a := newProfile(t)
+		e.join(e.mint(newRoom(t), &roomsv1.CodePolicy{MaxUses: 1}), a)
+		var h []byte
+		if err := e.ext.svc.deps.DB.Raw().QueryRow(`SELECT invitee_hash FROM rooms_invite_code_uses`).Scan(&h); err != nil {
+			t.Fatal(err)
+		}
+		if len(h) != 32 || bytes.Contains(h, a) {
+			t.Fatalf("hash %x", h)
+		}
+	})
+
+	t.Run("concurrent retries by one profile spend one use", func(t *testing.T) {
+		e := newEnv(t)
+		_, a := newProfile(t)
+		code := e.mint(newRoom(t), &roomsv1.CodePolicy{MaxUses: 3})
 		var wg sync.WaitGroup
-		for range joiners {
+		for range 12 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				<-start
-				results <- e.join(code, prof).Result
+				if got := e.join(code, a).Result; got != ok {
+					t.Error(got)
+				}
 			}()
 		}
-		var revoked roomsv1.JoinResult
-		wg.Add(1)
-		go func() { defer wg.Done(); <-start; revoked = e.revoke(code, r.priv) }()
-		close(start)
 		wg.Wait()
-		close(results)
-		if revoked != ok {
-			t.Fatalf("iter %d: revoke %v", i, revoked)
+		if e.ledger(t) != 1 {
+			t.Fatalf("ledger rows %d", e.ledger(t))
 		}
-		for res := range results {
-			if res != ok && res != invalid {
-				t.Fatalf("iter %d: join %v", i, res)
-			}
+	})
+}
+
+func TestLazyExpiry(t *testing.T) {
+	t.Run("an expired code is indistinguishable from an unknown one", func(t *testing.T) {
+		e := newEnv(t)
+		_, prof := newProfile(t)
+		expired := e.mint(newRoom(t), &roomsv1.CodePolicy{ExpiryMillis: 1})
+		unknown := &roomsv1.InviteCode{Value: bytes.Repeat([]byte{7}, codeBytes)}
+		a, b := e.join(expired, prof), e.join(unknown, prof)
+		if !proto.Equal(a, b) || a.Result != invalid {
+			t.Fatalf("expired %v unknown %v", a, b)
 		}
-		// Once revoke has returned, no join may succeed.
+	})
+
+	t.Run("join deletes an expired code and its ledger", func(t *testing.T) {
+		e := newEnv(t)
+		_, prof := newProfile(t)
+		live := e.mint(newRoom(t), nil)
+		exp := e.clock.Now().Add(time.Hour).UnixMilli()
+		code := e.mint(newRoom(t), &roomsv1.CodePolicy{ExpiryMillis: exp, MaxUses: 3})
+		if got := e.join(code, prof).Result; got != ok {
+			t.Fatal(got)
+		}
+		if e.codes(t) != 2 || e.ledger(t) != 1 {
+			t.Fatalf("before: %d codes %d ledger", e.codes(t), e.ledger(t))
+		}
+		e.clock.Advance(time.Hour)
 		if got := e.join(code, prof).Result; got != invalid {
-			t.Fatalf("iter %d: join after revoke %v", i, got)
+			t.Fatal(got)
 		}
-		if n := e.sql(`SELECT COUNT(*) FROM rooms_invite_codes`).int(t) + e.sql(`SELECT COUNT(*) FROM rooms_invite_code_uses`).int(t); n != 0 {
-			t.Fatalf("iter %d: rows left %d", i, n)
+		if e.codes(t) != 1 || e.ledger(t) != 0 {
+			t.Fatalf("after: %d codes %d ledger", e.codes(t), e.ledger(t))
 		}
-	}
+		if got := e.join(live, prof).Result; got != ok {
+			t.Fatalf("unexpired code: %v", got)
+		}
+	})
+
+	t.Run("revoke lookup deletes an expired code", func(t *testing.T) {
+		e := newEnv(t)
+		r := newRoom(t)
+		code := e.mint(r, &roomsv1.CodePolicy{ExpiryMillis: 1})
+		if e.codes(t) != 1 {
+			t.Fatal("not stored")
+		}
+		if got := e.revoke(code, r.priv); got != invalid {
+			t.Fatal(got)
+		}
+		if e.codes(t) != 0 {
+			t.Fatal("expired code left behind")
+		}
+	})
+
+	t.Run("expired codes are only removed when encountered, with no timers", func(t *testing.T) {
+		e := newEnv(t)
+		e.mint(newRoom(t), &roomsv1.CodePolicy{ExpiryMillis: 1})
+		e.clock.Advance(24 * time.Hour)
+		if e.codes(t) != 1 {
+			t.Fatal("swept without being encountered")
+		}
+		if p := e.clock.Pending(); p != 0 {
+			t.Fatalf("%d timers armed", p)
+		}
+	})
 }

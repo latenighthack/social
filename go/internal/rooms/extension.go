@@ -1,6 +1,7 @@
 // Package rooms is the Go port of the Social rooms Join service (server-mediated group invite
 // codes). It is a host.Extension: it owns its tables, mounts the Join gRPC service, and needs no
-// background work. Expiry is checked lazily on redemption; there is no periodic cleanup.
+// background work. Expiry is checked lazily: an expired code reads as unknown (INVALID_CODE) and its
+// rows are deleted when a join or revoke encounters it; there is no periodic cleanup.
 package rooms
 
 import (
@@ -101,6 +102,17 @@ CREATE TABLE rooms_invite_code_uses (
   used_at_millis BIGINT NOT NULL,
   PRIMARY KEY (lookup_key, use_seq)
 );`,
+		},
+	}, {
+		Version: 2,
+		Name:    "invite_code_use_invitee",
+		SQL: map[host.Dialect]string{
+			host.SQLite: `
+ALTER TABLE rooms_invite_code_uses ADD COLUMN invitee_hash BLOB;
+CREATE UNIQUE INDEX rooms_invite_code_uses_invitee ON rooms_invite_code_uses(lookup_key, invitee_hash);`,
+			host.Postgres: `
+ALTER TABLE rooms_invite_code_uses ADD COLUMN invitee_hash BYTEA;
+CREATE UNIQUE INDEX rooms_invite_code_uses_invitee ON rooms_invite_code_uses(lookup_key, invitee_hash);`,
 		},
 	}}
 }

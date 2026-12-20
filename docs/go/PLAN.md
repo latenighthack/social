@@ -108,7 +108,8 @@ is merged (server-confirmed contacts; start a `watchContacts` collector only aft
   with updates fanned out to it.
 - S-e: no profile-key rotation (per-relationship profiles contain a compromise).
 - S-g rooms Join: fix in Go only: expired code returns INVALID_CODE, an idempotent retry doesn't
-  spend a use, expired codes are deleted lazily.
+  spend a use, expired codes are deleted lazily. Done in `go/internal/rooms` (branch
+  `fix/rooms-join-go`); the Kotlin server is unchanged. See "Rooms Join" in `go/README.md`.
 - S-h: do NOT release the protoc-gen-kt toString redaction; the generator stays agnostic to
   content. Keep secrets out of logs at the source instead (don't log these protos / wrap secret
   bytes in redacting types where they're handled).
