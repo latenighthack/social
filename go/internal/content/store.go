@@ -47,27 +47,29 @@ CREATE TABLE content_objects (
 CREATE INDEX content_objects_expiry ON content_objects (expires_at);
 `
 
-// record is one persisted object variant. Hashes are lower-case hex.
+// record is one persisted object variant. Hashes are lower-case hex. No column names or links an
+// account: an asset is bound only to the commitment to its client-held upload secret.
 type record struct {
-	AssetID, Variant, Kind, Class, Owner, State string
-	Binding, StagingKey, FinalKey, Version      string
-	MimeType                                    string
-	DeclaredSize, Size                          int64
-	ExpectedSHA, SHA, TokenHash                 string
-	ExpiresAt, CreatedAt                        int64
+	AssetID, Variant, Kind, Class, State   string
+	Binding, StagingKey, FinalKey, Version string
+	MimeType                               string
+	DeclaredSize, Size                     int64
+	ExpectedSHA, SHA, TokenHash            string
+	ExpiresAt, CreatedAt                   int64
+	UploadCommitment                       string // "" for legacy rows
 }
 
-const columns = `asset_id, variant, kind, class, owner, state, binding, staging_key, final_key, object_version,
- mime_type, declared_size, size, expected_sha256, sha256, token_hash, expires_at, created_at`
+const columns = `asset_id, variant, kind, class, state, binding, staging_key, final_key, object_version,
+ mime_type, declared_size, size, expected_sha256, sha256, token_hash, expires_at, created_at, upload_commitment`
 
 func (r *record) args() []any {
-	return []any{r.AssetID, r.Variant, r.Kind, r.Class, r.Owner, r.State, r.Binding, r.StagingKey, r.FinalKey, r.Version,
-		r.MimeType, r.DeclaredSize, r.Size, r.ExpectedSHA, r.SHA, r.TokenHash, r.ExpiresAt, r.CreatedAt}
+	return []any{r.AssetID, r.Variant, r.Kind, r.Class, r.State, r.Binding, r.StagingKey, r.FinalKey, r.Version,
+		r.MimeType, r.DeclaredSize, r.Size, r.ExpectedSHA, r.SHA, r.TokenHash, r.ExpiresAt, r.CreatedAt, r.UploadCommitment}
 }
 
 func (r *record) dest() []any {
-	return []any{&r.AssetID, &r.Variant, &r.Kind, &r.Class, &r.Owner, &r.State, &r.Binding, &r.StagingKey, &r.FinalKey, &r.Version,
-		&r.MimeType, &r.DeclaredSize, &r.Size, &r.ExpectedSHA, &r.SHA, &r.TokenHash, &r.ExpiresAt, &r.CreatedAt}
+	return []any{&r.AssetID, &r.Variant, &r.Kind, &r.Class, &r.State, &r.Binding, &r.StagingKey, &r.FinalKey, &r.Version,
+		&r.MimeType, &r.DeclaredSize, &r.Size, &r.ExpectedSHA, &r.SHA, &r.TokenHash, &r.ExpiresAt, &r.CreatedAt, &r.UploadCommitment}
 }
 
 // queryer is satisfied by host.Tx and *sql.DB.
@@ -166,8 +168,19 @@ func (d db) nextDeadline(ctx context.Context) (ms int64, ok bool, err error) {
 	return v.Int64, v.Valid, err
 }
 
+// uploadPseudonym drops the account-derived owner column and binds assets to the commitment to a
+// client-held per-asset upload secret instead. Reservations made before it have no commitment and
+// can no longer be finalized; they expire as usual. Finalized assets keep resolving.
+const uploadPseudonym = `
+ALTER TABLE content_objects DROP COLUMN owner;
+ALTER TABLE content_objects ADD COLUMN upload_commitment TEXT NOT NULL DEFAULT '';
+`
+
 func migrations() []host.Migration {
-	return []host.Migration{{Version: 1, Name: "content_objects", SQL: map[host.Dialect]string{host.SQLite: schema, host.Postgres: schema}}}
+	return []host.Migration{
+		{Version: 1, Name: "content_objects", SQL: map[host.Dialect]string{host.SQLite: schema, host.Postgres: schema}},
+		{Version: 2, Name: "content_upload_pseudonym", SQL: map[host.Dialect]string{host.SQLite: uploadPseudonym, host.Postgres: uploadPseudonym}},
+	}
 }
 
 var errQuota = fmt.Errorf("content storage quota exhausted")

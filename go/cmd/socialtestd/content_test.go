@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"io"
 	"net"
@@ -57,15 +58,19 @@ func TestContentAdapters(t *testing.T) {
 			const svc = "/com.latenighthack.social.remotecontent.v1.RemoteAssets/"
 			data := []byte("ciphertext-bytes-for-" + tc.name)
 			digest := sha256.Sum256(data)
+			// The per-asset upload secret; the reservation carries only its commitment.
+			secret := make([]byte, 32)
+			_, _ = rand.Read(secret)
+			commitment := sha256.Sum256(append([]byte("social.remote-content.upload-secret.v1"), secret...))
 
 			var reserved remotecontentv1.ReserveAssetResponse
-			if err := c.Call(ctx, svc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{Variant: "original", SizeBytes: int64(len(data))}, &reserved); err != nil {
+			if err := c.Call(ctx, svc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{Variant: "original", SizeBytes: int64(len(data)), UploadCommitment: commitment[:]}, &reserved); err != nil {
 				t.Fatal(err)
 			}
 			if status := send(t, reserved.Upload, data); status != http.StatusOK {
 				t.Fatalf("PUT: %d", status)
 			}
-			finalize := &remotecontentv1.FinalizeAssetRequest{AssetId: reserved.AssetId, Variant: "original", Sha256: digest[:]}
+			finalize := &remotecontentv1.FinalizeAssetRequest{AssetId: reserved.AssetId, Variant: "original", Sha256: digest[:], UploadSecret: secret}
 			for i := 0; i < 2; i++ { // the second finalize is a duplicate and must succeed identically
 				var fin remotecontentv1.FinalizeAssetResponse
 				if err := c.Call(ctx, svc+"FinalizeAsset", finalize, &fin); err != nil || !bytes.Equal(fin.Sha256, digest[:]) {
@@ -78,7 +83,7 @@ func TestContentAdapters(t *testing.T) {
 				t.Fatalf("overwrite PUT: %d", status)
 			}
 			otherDigest := sha256.Sum256(other)
-			if err := c.Call(ctx, svc+"FinalizeAsset", &remotecontentv1.FinalizeAssetRequest{AssetId: reserved.AssetId, Variant: "original", Sha256: otherDigest[:]}, &remotecontentv1.FinalizeAssetResponse{}); err == nil {
+			if err := c.Call(ctx, svc+"FinalizeAsset", &remotecontentv1.FinalizeAssetRequest{AssetId: reserved.AssetId, Variant: "original", Sha256: otherDigest[:], UploadSecret: secret}, &remotecontentv1.FinalizeAssetResponse{}); err == nil {
 				t.Fatal("finalize with another digest succeeded")
 			}
 			var resolved remotecontentv1.ResolveAssetResponse

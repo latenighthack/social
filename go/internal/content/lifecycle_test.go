@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,14 +207,18 @@ func TestDigestBinding(t *testing.T) {
 
 func TestReserveValidation(t *testing.T) {
 	e := newEnv(t, flows[0])
+	c := commit(newSecret())
 	cases := map[string]*remotecontentv1.ReserveAssetRequest{
-		"unknown class": {MediaClass: "nope", SizeBytes: 1},
-		"zero size":     {SizeBytes: 0},
-		"too big":       {SizeBytes: content.MaxObjectBytes + 1},
-		"bad variant":   {Variant: "../x", SizeBytes: 1},
-		"bad digest":    {SizeBytes: 1, Sha256: []byte{1}},
-		"bad mime":      {SizeBytes: 1, MimeType: "a\nb"},
-		"foreign asset": {SizeBytes: 1, AssetId: "does-not-exist"},
+		"unknown class":     {MediaClass: "nope", SizeBytes: 1, UploadCommitment: c},
+		"zero size":         {SizeBytes: 0, UploadCommitment: c},
+		"too big":           {SizeBytes: content.MaxObjectBytes + 1, UploadCommitment: c},
+		"bad variant":       {Variant: "../x", SizeBytes: 1, UploadCommitment: c},
+		"bad digest":        {SizeBytes: 1, Sha256: []byte{1}, UploadCommitment: c},
+		"bad mime":          {SizeBytes: 1, MimeType: "a\nb", UploadCommitment: c},
+		"foreign asset":     {SizeBytes: 1, AssetId: "does-not-exist", UploadSecret: newSecret()},
+		"no commitment":     {SizeBytes: 1},
+		"short commitment":  {SizeBytes: 1, UploadCommitment: c[:16]},
+		"secret, new asset": {SizeBytes: 1, UploadSecret: newSecret()},
 	}
 	for name, req := range cases {
 		if c := e.rpc(assetsSvc+"ReserveAsset", req, nil); c == codes.OK {
@@ -225,19 +230,20 @@ func TestReserveValidation(t *testing.T) {
 func TestVariantsOfOneAsset(t *testing.T) {
 	e := newEnv(t, flows[1])
 	thumb := []byte("thumb")
+	secret := newSecret()
 	var a remotecontentv1.ReserveAssetResponse
-	e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{Variant: "original", SizeBytes: int64(len(png)), Sha256: sum(png)}, &a)
+	e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{Variant: "original", SizeBytes: int64(len(png)), Sha256: sum(png), UploadCommitment: commit(secret)}, &a)
 	var b remotecontentv1.ReserveAssetResponse
-	if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: a.AssetId, Variant: "thumb", SizeBytes: int64(len(thumb)), Sha256: sum(thumb)}, &b); c != codes.OK || b.AssetId != a.AssetId {
+	if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: a.AssetId, Variant: "thumb", SizeBytes: int64(len(thumb)), Sha256: sum(thumb), UploadSecret: secret}, &b); c != codes.OK || b.AssetId != a.AssetId {
 		t.Fatalf("second variant: %v", c)
 	}
-	if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: a.AssetId, Variant: "thumb", SizeBytes: 1}, nil); c != codes.AlreadyExists {
+	if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: a.AssetId, Variant: "thumb", SizeBytes: 1, UploadSecret: secret}, nil); c != codes.AlreadyExists {
 		t.Fatalf("duplicate variant: %v", c)
 	}
 	e.upload(&a, png)
 	e.upload(&b, thumb)
 	for _, v := range []string{"original", "thumb"} {
-		if c := e.rpc(assetsSvc+"FinalizeAsset", &remotecontentv1.FinalizeAssetRequest{AssetId: a.AssetId, Variant: v}, nil); c != codes.OK {
+		if _, c := e.finalizeWith(a.AssetId, v, nil, secret); c != codes.OK {
 			t.Fatalf("finalize %s: %v", v, c)
 		}
 	}
@@ -246,28 +252,134 @@ func TestVariantsOfOneAsset(t *testing.T) {
 	}
 }
 
-func TestOwnerScopesReserveAndFinalize(t *testing.T) {
-	owner := "alice"
-	e := newEnv(t, flows[0], func(o *content.Options) {
-		o.Owner = func(context.Context) string { return owner }
+// --- upload pseudonym: the per-asset secret, never the account ---
+
+func TestUploadSecretScopesFinalizeAndVariants(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, storage []lockerstest.Option) {
+		e := newEnvOn(t, flows[0], storage)
+		r := e.reserve(png, true)
+		secret := e.secrets[r.AssetId]
+		e.upload(r, png)
+
+		// The answer for an asset that does not exist; every proof failure must match it exactly.
+		code, notFound := e.call(assetsSvc+"FinalizeAsset", &remotecontentv1.FinalizeAssetRequest{AssetId: "does-not-exist", Variant: "original", UploadSecret: secret}, nil)
+		if code != codes.NotFound {
+			t.Fatalf("unknown asset: %v", code)
+		}
+		wrong := map[string][]byte{
+			"missing":        nil,
+			"wrong":          newSecret(),
+			"short":          secret[:16],
+			"the commitment": commit(secret),
+		}
+		expectNotFound := func(what string, c codes.Code, msg string) {
+			t.Helper()
+			if c != codes.NotFound || msg != notFound {
+				t.Fatalf("%s: got %v %q, want exactly the unknown-asset answer %q", what, c, msg, notFound)
+			}
+		}
+		check := func(phase string) {
+			t.Helper()
+			for name, s := range wrong {
+				c, msg := e.call(assetsSvc+"FinalizeAsset", &remotecontentv1.FinalizeAssetRequest{AssetId: r.AssetId, Variant: "original", UploadSecret: s}, nil)
+				expectNotFound(phase+" finalize, "+name+" secret", c, msg)
+				// Extending the asset with a further variant, including one that already exists.
+				for _, v := range []string{"thumb", "original"} {
+					c, msg = e.call(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: r.AssetId, Variant: v, SizeBytes: 1, UploadSecret: s}, nil)
+					expectNotFound(phase+" add variant "+v+", "+name+" secret", c, msg)
+				}
+			}
+		}
+		check("pending")
+		// The right secret: finalize, then extend the asset with a variant.
+		if _, c := e.finalize(r.AssetId, nil); c != codes.OK {
+			t.Fatalf("finalize with the secret: %v", c)
+		}
+		check("ready")
+		var thumb remotecontentv1.ReserveAssetResponse
+		if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: r.AssetId, Variant: "thumb", SizeBytes: 5, Sha256: sum([]byte("thumb")), UploadSecret: secret}, &thumb); c != codes.OK || thumb.AssetId != r.AssetId {
+			t.Fatalf("add variant with the secret: %v", c)
+		}
+		e.upload(&thumb, []byte("thumb"))
+		if _, c := e.finalizeWith(r.AssetId, "thumb", nil, newSecret()); c != codes.NotFound {
+			t.Fatalf("finalize a further variant with a wrong secret: %v", c)
+		}
+		if _, c := e.finalizeWith(r.AssetId, "thumb", nil, secret); c != codes.OK {
+			t.Fatalf("finalize a further variant with the secret: %v", c)
+		}
+		if _, c := e.finalize(r.AssetId, nil); c != codes.OK {
+			t.Fatalf("duplicate finalize with the secret: %v", c)
+		}
+		// Another asset's secret proves nothing about this one.
+		other := e.reserve([]byte("other"), true)
+		if _, c := e.finalizeWith(r.AssetId, "original", nil, e.secrets[other.AssetId]); c != codes.NotFound {
+			t.Fatalf("finalize with another asset's secret: %v", c)
+		}
+		// The download side is opaque-locator based and needs no secret.
+		if _, c := e.resolve(r.AssetId); c != codes.OK {
+			t.Fatalf("resolve: %v", c)
+		}
 	})
-	r := e.reserve(png, true)
-	e.upload(r, png)
-	owner = "mallory"
-	if _, c := e.finalize(r.AssetId, nil); c != codes.NotFound {
-		t.Fatalf("finalize by another owner: %v", c)
-	}
-	if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: r.AssetId, Variant: "thumb", SizeBytes: 1}, nil); c != codes.NotFound {
-		t.Fatalf("extend by another owner: %v", c)
-	}
-	owner = "alice"
-	if _, c := e.finalize(r.AssetId, nil); c != codes.OK {
-		t.Fatalf("finalize by owner: %v", c)
-	}
-	owner = "mallory"
-	if _, c := e.resolve(r.AssetId); c != codes.OK {
-		t.Fatalf("download side is opaque-locator based and needs no owner: %v", c)
-	}
+}
+
+func TestRowsNameNoAccount(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, storage []lockerstest.Option) {
+		e := newEnvOn(t, flows[0], storage)
+		a := e.reserve(png, true)
+		e.upload(a, png)
+		if _, c := e.finalize(a.AssetId, nil); c != codes.OK {
+			t.Fatal(c)
+		}
+		if c := e.rpc(assetsSvc+"ReserveAsset", &remotecontentv1.ReserveAssetRequest{AssetId: a.AssetId, Variant: "thumb", SizeBytes: 1, UploadSecret: e.secrets[a.AssetId]}, nil); c != codes.OK {
+			t.Fatal(c)
+		}
+		b := e.reserve([]byte("second asset, same client"), true)
+		legacy := e.create("image/png")
+		e.do("PUT", legacy.UploadUrl, png)
+
+		rows, err := content.Rows(context.Background(), e.ext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 4 {
+			t.Fatalf("rows: %d", len(rows))
+		}
+		// Exactly these columns: none names, or could hold, an account or caller identity.
+		want := []string{"asset_id", "binding", "class", "created_at", "declared_size", "expected_sha256", "expires_at",
+			"final_key", "kind", "mime_type", "object_version", "sha256", "size", "staging_key", "state", "token_hash",
+			"upload_commitment", "variant"}
+		var got []string
+		for col := range rows[0] {
+			got = append(got, col)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("content_objects columns %v, want %v", got, want)
+		}
+		commitments := map[string]string{}
+		for _, row := range rows {
+			if row["kind"] == "legacy" {
+				if row["upload_commitment"] != "" {
+					t.Fatalf("legacy row has a commitment: %v", row)
+				}
+				continue
+			}
+			secret := e.secrets[row["asset_id"]]
+			if want := fmt.Sprintf("%x", commit(secret)); row["upload_commitment"] != want {
+				t.Fatalf("asset %s variant %s stores commitment %q, want %q", row["asset_id"], row["variant"], row["upload_commitment"], want)
+			}
+			for col, v := range row {
+				if strings.Contains(v, fmt.Sprintf("%x", secret)) || strings.Contains(v, string(secret)) {
+					t.Fatalf("column %s stores the upload secret", col)
+				}
+			}
+			commitments[row["asset_id"]] = row["upload_commitment"]
+		}
+		// Two assets from one client share nothing that links them.
+		if len(commitments) != 2 || commitments[a.AssetId] == commitments[b.AssetId] {
+			t.Fatalf("assets from one client are linkable by commitment: %v", commitments)
+		}
+	})
 }
 
 func TestInterruptedLocalUpload(t *testing.T) {

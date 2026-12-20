@@ -81,9 +81,6 @@ type Options struct {
 	DefaultClass string
 	Legacy       LegacyOptions
 	Quota        Quota
-	// Owner derives the caller identity recorded at reserve and checked at finalize. Nil means
-	// anonymous (the legacy service had no caller identity either).
-	Owner func(ctx context.Context) string
 	// AuthorizeRead gates application downloads of Private classes before any bytes are served.
 	AuthorizeRead func(r *http.Request, class string) error
 }

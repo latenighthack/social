@@ -69,7 +69,8 @@ var (
 // Config selects Social features. A nil feature is not registered.
 type Config struct {
 	// Content enables remote content (legacy CreateContent + PUT/GET and RemoteAssets) from JSON
-	// configuration. ContentBase supplies hooks (Owner, AuthorizeRead) and is merged with it.
+	// configuration. ContentBase supplies hooks (AuthorizeRead) and is merged with it. RemoteAssets
+	// binds each upload to a per-asset pseudonym (a client-held secret), never to an account.
 	Content     *ContentConfig
 	ContentBase ContentOptions
 	// ContentAdapters enables remote content from adapters built in code. Mutually exclusive with

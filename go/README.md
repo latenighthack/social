@@ -49,6 +49,16 @@ paths, plus the `RemoteAssets` reserve → upload → finalize → resolve servi
 `Wake.Schedule`; there is no sweep loop. Never log request URLs or query strings for `/content`: they
 carry upload capabilities.
 
+RemoteAssets uploads are bound to a per-asset pseudonym, never to an account. The client generates a
+random 32-byte upload secret for each asset and reserves it with only the commitment
+`SHA-256("social.remote-content.upload-secret.v1" || secret)`. Finalizing a variant and reserving a
+further variant of the asset present the secret (over TLS); the service checks it against the stored
+commitment in constant time and answers a missing or wrong secret exactly as an unknown asset
+(`NOT_FOUND`). `content_objects` has no owner or account column (migration 2 dropped it), so nothing
+on the server links an asset to an account or two assets to each other. There is no owner hook to
+configure. Resolve and download stay opaque-locator based. Content tests run on memory, a SQLite file
+and PostgreSQL (`internal/pgtest`, the same ephemeral server and `LOGIN_TEST_PG_URL` as login).
+
 `socialtestd -content-store=filesystem|s3` serves remote content (legacy CreateContent and
 RemoteAssets) under an `avatar` class. `-content-dir` picks the filesystem root (default: a temporary
 directory), `-content-s3-fake` runs gofakes3 in-process (required for `s3`; `-content-s3-fake-addr`

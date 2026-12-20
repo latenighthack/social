@@ -33,8 +33,13 @@ type ReserveAssetRequest struct {
 	SizeBytes int64 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	// Optional SHA-256 of the exact uploaded bytes. It must be supplied here or at finalize.
 	Sha256 []byte `protobuf:"bytes,5,opt,name=sha256,proto3" json:"sha256,omitempty"`
-	// Optional existing asset id owned by the caller, to reserve a further variant of that asset.
-	AssetId       string `protobuf:"bytes,6,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	// Optional existing asset id, to reserve a further variant of that asset. Requires upload_secret.
+	AssetId string `protobuf:"bytes,6,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	// Commitment to the new asset's 32-byte upload secret (see the file comment). Required when
+	// asset_id is empty; ignored otherwise.
+	UploadCommitment []byte `protobuf:"bytes,7,opt,name=upload_commitment,json=uploadCommitment,proto3" json:"upload_commitment,omitempty"`
+	// The asset's 32-byte upload secret. Required when asset_id is set. Secret: never logged.
+	UploadSecret  []byte `protobuf:"bytes,8,opt,name=upload_secret,json=uploadSecret,proto3" json:"upload_secret,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -109,6 +114,20 @@ func (x *ReserveAssetRequest) GetAssetId() string {
 		return x.AssetId
 	}
 	return ""
+}
+
+func (x *ReserveAssetRequest) GetUploadCommitment() []byte {
+	if x != nil {
+		return x.UploadCommitment
+	}
+	return nil
+}
+
+func (x *ReserveAssetRequest) GetUploadSecret() []byte {
+	if x != nil {
+		return x.UploadSecret
+	}
+	return nil
 }
 
 type UploadHeader struct {
@@ -307,7 +326,9 @@ type FinalizeAssetRequest struct {
 	AssetId string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
 	Variant string                 `protobuf:"bytes,2,opt,name=variant,proto3" json:"variant,omitempty"`
 	// SHA-256 of the uploaded bytes when it was not bound at reserve.
-	Sha256        []byte `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Sha256 []byte `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	// The asset's 32-byte upload secret. Required. Secret: never logged.
+	UploadSecret  []byte `protobuf:"bytes,4,opt,name=upload_secret,json=uploadSecret,proto3" json:"upload_secret,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -359,6 +380,13 @@ func (x *FinalizeAssetRequest) GetVariant() string {
 func (x *FinalizeAssetRequest) GetSha256() []byte {
 	if x != nil {
 		return x.Sha256
+	}
+	return nil
+}
+
+func (x *FinalizeAssetRequest) GetUploadSecret() []byte {
+	if x != nil {
+		return x.UploadSecret
 	}
 	return nil
 }
@@ -582,8 +610,11 @@ type PendingAssetUpload struct {
 	OwnerAccountId  string `protobuf:"bytes,8,opt,name=owner_account_id,json=ownerAccountId,proto3" json:"owner_account_id,omitempty"`
 	Attempts        int64  `protobuf:"varint,9,opt,name=attempts,proto3" json:"attempts,omitempty"`
 	FailureReason   string `protobuf:"bytes,10,opt,name=failure_reason,json=failureReason,proto3" json:"failure_reason,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The asset's upload secret, so a resumed upload can still finalize. Secret: never logged; never
+	// interpolate this record into a string.
+	UploadSecret  []byte `protobuf:"bytes,11,opt,name=upload_secret,json=uploadSecret,proto3" json:"upload_secret,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PendingAssetUpload) Reset() {
@@ -686,11 +717,18 @@ func (x *PendingAssetUpload) GetFailureReason() string {
 	return ""
 }
 
+func (x *PendingAssetUpload) GetUploadSecret() []byte {
+	if x != nil {
+		return x.UploadSecret
+	}
+	return nil
+}
+
 var File_remotecontent_v1_assets_proto protoreflect.FileDescriptor
 
 const file_remotecontent_v1_assets_proto_rawDesc = "" +
 	"\n" +
-	"\x1dremotecontent/v1/assets.proto\x12)com.latenighthack.social.remotecontent.v1\"\xbf\x01\n" +
+	"\x1dremotecontent/v1/assets.proto\x12)com.latenighthack.social.remotecontent.v1\"\x91\x02\n" +
 	"\x13ReserveAssetRequest\x12\x1f\n" +
 	"\vmedia_class\x18\x01 \x01(\tR\n" +
 	"mediaClass\x12\x18\n" +
@@ -699,7 +737,9 @@ const file_remotecontent_v1_assets_proto_rawDesc = "" +
 	"\n" +
 	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\x12\x16\n" +
 	"\x06sha256\x18\x05 \x01(\fR\x06sha256\x12\x19\n" +
-	"\basset_id\x18\x06 \x01(\tR\aassetId\"8\n" +
+	"\basset_id\x18\x06 \x01(\tR\aassetId\x12+\n" +
+	"\x11upload_commitment\x18\a \x01(\fR\x10uploadCommitment\x12#\n" +
+	"\rupload_secret\x18\b \x01(\fR\fuploadSecret\"8\n" +
 	"\fUploadHeader\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\"\xd8\x01\n" +
@@ -712,11 +752,12 @@ const file_remotecontent_v1_assets_proto_rawDesc = "" +
 	"\x14ReserveAssetResponse\x12\x19\n" +
 	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x18\n" +
 	"\avariant\x18\x02 \x01(\tR\avariant\x12S\n" +
-	"\x06upload\x18\x03 \x01(\v2;.com.latenighthack.social.remotecontent.v1.UploadCapabilityR\x06upload\"c\n" +
+	"\x06upload\x18\x03 \x01(\v2;.com.latenighthack.social.remotecontent.v1.UploadCapabilityR\x06upload\"\x88\x01\n" +
 	"\x14FinalizeAssetRequest\x12\x19\n" +
 	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x18\n" +
 	"\avariant\x18\x02 \x01(\tR\avariant\x12\x16\n" +
-	"\x06sha256\x18\x03 \x01(\fR\x06sha256\"\x83\x01\n" +
+	"\x06sha256\x18\x03 \x01(\fR\x06sha256\x12#\n" +
+	"\rupload_secret\x18\x04 \x01(\fR\fuploadSecret\"\x83\x01\n" +
 	"\x15FinalizeAssetResponse\x12\x19\n" +
 	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x18\n" +
 	"\avariant\x18\x02 \x01(\tR\avariant\x12\x1d\n" +
@@ -732,7 +773,7 @@ const file_remotecontent_v1_assets_proto_rawDesc = "" +
 	"\tmime_type\x18\x03 \x01(\tR\bmimeType\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\x12\x16\n" +
-	"\x06sha256\x18\x05 \x01(\fR\x06sha256\"\x81\x03\n" +
+	"\x06sha256\x18\x05 \x01(\fR\x06sha256\"\xa6\x03\n" +
 	"\x12PendingAssetUpload\x12\x19\n" +
 	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x18\n" +
 	"\avariant\x18\x02 \x01(\tR\avariant\x12S\n" +
@@ -744,7 +785,8 @@ const file_remotecontent_v1_assets_proto_rawDesc = "" +
 	"\x10owner_account_id\x18\b \x01(\tR\x0eownerAccountId\x12\x1a\n" +
 	"\battempts\x18\t \x01(\x03R\battempts\x12%\n" +
 	"\x0efailure_reason\x18\n" +
-	" \x01(\tR\rfailureReason2\xc7\x03\n" +
+	" \x01(\tR\rfailureReason\x12#\n" +
+	"\rupload_secret\x18\v \x01(\fR\fuploadSecret2\xc7\x03\n" +
 	"\fRemoteAssets\x12\x8f\x01\n" +
 	"\fReserveAsset\x12>.com.latenighthack.social.remotecontent.v1.ReserveAssetRequest\x1a?.com.latenighthack.social.remotecontent.v1.ReserveAssetResponse\x12\x92\x01\n" +
 	"\rFinalizeAsset\x12?.com.latenighthack.social.remotecontent.v1.FinalizeAssetRequest\x1a@.com.latenighthack.social.remotecontent.v1.FinalizeAssetResponse\x12\x8f\x01\n" +
