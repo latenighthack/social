@@ -51,7 +51,7 @@ func (s *legacyService) CreateContent(ctx context.Context, req *remotecontentv1.
 	id, token := randomBytes(16), randomBytes(32)
 	now := e.nowMs()
 	r := &record{
-		AssetID: EncodeID(id), Kind: kindLegacy, Class: legacyClass, Owner: e.owner(ctx), State: stateReserved,
+		AssetID: EncodeID(id), Kind: kindLegacy, Class: legacyClass, State: stateReserved,
 		Binding: e.opts.Legacy.Writer, StagingKey: randomKey("staging"), FinalKey: randomKey("blobs"),
 		MimeType: strings.TrimSpace(mimeType), DeclaredSize: MaxObjectBytes, TokenHash: tokenHash(token),
 		ExpiresAt: now + legacyTTL.Milliseconds(), CreatedAt: now,

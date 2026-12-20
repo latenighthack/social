@@ -109,16 +109,17 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
                 uploader.prepare(); uploader.start()
                 val ciphertext = ByteArray(10_000) { (it * 31).toByte() }
                 val digest = sha256(ciphertext)
-                val original = client.content.reserveAsset("avatar", "original", ciphertext.size.toLong())
+                val secret = RemoteContentClient.UploadSecret.generate()
+                val original = client.content.reserveAsset("avatar", "original", ciphertext.size.toLong(), secret)
                 // A second variant of the same asset.
-                val thumb = client.content.reserveAsset("avatar", "thumb", 3, original.assetId)
+                val thumb = client.content.reserveAsset("avatar", "thumb", 3, secret, original.assetId)
                 assertEquals(original.assetId, thumb.assetId)
                 // Not resolvable while pending.
                 assertEquals(Codes.NOT_FOUND, kotlin.runCatching { client.content.resolveAsset(original.assetId, "original") }
                     .exceptionOrNull().let { (it as RpcResponseException).code })
 
-                uploader.enqueueAsset(original, ciphertext, digest)
-                uploader.enqueueAsset(thumb, byteArrayOf(1, 2, 3), sha256(byteArrayOf(1, 2, 3)))
+                uploader.enqueueAsset(original, secret, ciphertext, digest)
+                uploader.enqueueAsset(thumb, secret, byteArrayOf(1, 2, 3), sha256(byteArrayOf(1, 2, 3)))
                 uploader.finalized(original.assetId, "original")
                 uploader.finalized(thumb.assetId, "thumb")
                 assertContentEquals(ciphertext, fetch(client.content, fixture, original.assetId, "original"))
@@ -127,10 +128,11 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
 
                 // Duplicate finalize: explicitly, and as a restarted uploader replaying a variant it had
                 // already finalized (its row survived a crash after finalize).
-                assertContentEquals(digest, client.content.finalizeAsset(original.assetId, "original", digest).sha256)
+                assertContentEquals(digest, client.content.finalizeAsset(original.assetId, "original", digest, secret).sha256)
                 uploader.stopAndJoin()
                 PendingAssetUploadStore(db).savePending(com.latenighthack.social.remotecontent.v1.PendingAssetUpload {
                     assetId = original.assetId; variant = "original"; upload = original.upload; bytes = ciphertext; sha256 = digest
+                    uploadSecret = secret.bytes
                 })
                 uploader = RemoteContentUploaderImpl(client.content, db, retryIntervalMillis = 100)
                 uploader.prepare(); uploader.start()
@@ -145,7 +147,7 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
                 if (adapter == ContentAdapter.FILESYSTEM) {
                     assertEquals(409, (put.exceptionOrNull() as TransferRejectedException).status)
                 }
-                val refinalize = kotlin.runCatching { client.content.finalizeAsset(original.assetId, "original", sha256(other)) }
+                val refinalize = kotlin.runCatching { client.content.finalizeAsset(original.assetId, "original", sha256(other), secret) }
                 assertEquals(Codes.FAILED_PRECONDITION, (refinalize.exceptionOrNull() as RpcResponseException).code)
                 assertContentEquals(ciphertext, fetch(client.content, fixture, original.assetId, "original"))
             } finally { uploader.stopAndJoin(); db.close(); client.http.close() }
@@ -161,12 +163,15 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
             try {
                 uploader.prepare(); uploader.start()
                 val ciphertext = ByteArray(10_000) { (it * 31).toByte() }
-                val reservation = guard.run { client.content.reserveAsset("avatar", "original", ciphertext.size.toLong()) }
+                val uploadSecret = RemoteContentClient.UploadSecret.generate()
+                guard.secret("upload secret", uploadSecret.bytes)
+                guard.observe(uploadSecret)
+                val reservation = guard.run { client.content.reserveAsset("avatar", "original", ciphertext.size.toLong(), uploadSecret) }
                 val capability = reservation.upload!!
                 guard.secret("upload capability URL", capability.url)
                 capability.headers.filter { it.value.length >= 8 }.forEach { guard.secret("upload header ${it.name}", it.value) }
                 guard.run {
-                    uploader.enqueueAsset(reservation, ciphertext, sha256(ciphertext))
+                    uploader.enqueueAsset(reservation, uploadSecret, ciphertext, sha256(ciphertext))
                     uploader.finalized(reservation.assetId, "original")
                     fetch(client.content, fixture, reservation.assetId, "original")
                 }
@@ -179,9 +184,48 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
                 val legacy = client.content.createContent("image/png")
                 guard.secret("legacy upload URL", legacy.uploadUrl.substringAfter('?', legacy.uploadUrl))
                 guard.attempt { client.content.upload(legacy.uploadUrl + "0", byteArrayOf(1, 2, 3)) }
+                // Refused RPCs that carried the upload secret must not echo it.
+                guard.failure { client.content.reserveAsset("avatar", "original", 1, uploadSecret, reservation.assetId) }
+                guard.failure { client.content.finalizeAsset(reservation.assetId, "missing", sha256(ciphertext), uploadSecret) }
 
                 guard.assertClean()
             } finally { uploader.stopAndJoin(); db.close(); client.http.close() }
+        }
+
+    @Test(timeout = 90_000)
+    fun `a second client that knows the asset id but not its upload secret can neither finalize nor extend it`() =
+        runContentServerTest(adapter) { server, fixture ->
+            val owner = Client(server.rpcClient)
+            val other = Client(server.rpcClient)
+            try {
+                val ciphertext = ByteArray(4096) { (it * 13).toByte() }
+                val digest = sha256(ciphertext)
+                val secret = RemoteContentClient.UploadSecret.generate()
+                val reservation = owner.content.reserveAsset("avatar", "original", ciphertext.size.toLong(), secret)
+                owner.content.putAsset(reservation.upload!!, ciphertext)
+
+                suspend fun rejected(what: String, call: suspend () -> Unit) {
+                    val failure = kotlin.runCatching { call() }.exceptionOrNull()
+                    assertEquals(Codes.NOT_FOUND, (failure as? RpcResponseException)?.code, "$what: $failure")
+                }
+                // Before and after the owner finalizes, the other client is told the asset does not exist.
+                suspend fun otherIsRejected() {
+                    rejected("finalize") { other.content.finalizeAsset(reservation.assetId, "original", digest, RemoteContentClient.UploadSecret.generate()) }
+                    rejected("extend") { other.content.reserveAsset("avatar", "thumb", 3, RemoteContentClient.UploadSecret.generate(), reservation.assetId) }
+                    rejected("extend an existing variant") {
+                        other.content.reserveAsset("avatar", "original", 3, RemoteContentClient.UploadSecret.generate(), reservation.assetId)
+                    }
+                }
+                otherIsRejected()
+                assertEquals(Codes.NOT_FOUND, (kotlin.runCatching { other.content.resolveAsset(reservation.assetId, "original") }
+                    .exceptionOrNull() as RpcResponseException).code, "the other client's attempts must not finalize the asset")
+
+                assertContentEquals(digest, owner.content.finalizeAsset(reservation.assetId, "original", digest, secret).sha256)
+                otherIsRejected()
+                // The owner can still extend it; reading stays open to anyone with the id.
+                owner.content.reserveAsset("avatar", "thumb", 3, secret, reservation.assetId)
+                assertContentEquals(ciphertext, fetch(other.content, fixture, reservation.assetId, "original"))
+            } finally { owner.http.close(); other.http.close() }
         }
 
     /** Sends half the body, then hangs until cancelled, as a process killed mid-PUT would. */
@@ -215,14 +259,16 @@ class RemoteAssetsLargeTest(private val adapter: ContentAdapter) {
         try {
             first.prepare(); first.start()
             val ciphertext = ByteArray(256 * 1024) { (it % 251).toByte() }
-            val reservation = client.content.reserveAsset("avatar", "original", ciphertext.size.toLong())
-            first.enqueueAsset(reservation, ciphertext, sha256(ciphertext))
+            val secret = RemoteContentClient.UploadSecret.generate()
+            val reservation = client.content.reserveAsset("avatar", "original", ciphertext.size.toLong(), secret)
+            first.enqueueAsset(reservation, secret, ciphertext, sha256(ciphertext))
             withContext(Dispatchers.Default) { withTimeout(30_000) { killed.halfSent.await() } }
             first.stopAndJoin() // the process dies with the PUT half sent
 
             val row = PendingAssetUploadStore(db).getPending(reservation.assetId, "original")
             assertNotNull(row, "the queued upload did not survive")
             assertFalse(row.uploaded)
+            assertContentEquals(secret.bytes, row.uploadSecret, "the upload secret did not survive")
             assertEquals(Codes.NOT_FOUND, (kotlin.runCatching { client.content.resolveAsset(reservation.assetId, "original") }
                 .exceptionOrNull() as RpcResponseException).code)
 

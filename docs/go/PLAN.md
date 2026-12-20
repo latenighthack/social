@@ -73,7 +73,7 @@ Pending / external:
   `avatars-domain` (on-device metadata stripping, per-variant AES-GCM, disclosure in the signed
   profile Avatar, publish after finalize), socialtestd content flags, large tests on filesystem / S3 /
   CDN. Open: platform thumbnail generation, profile disclosures readable by anyone with the profile id
-  (keyspace 3 is open), content Owner hook unset in socialtestd, room avatars still legacy plaintext,
+  (keyspace 3 is open), room avatars still legacy plaintext,
   no avatar watch use case, content keys visible in generated `toString()` until the redaction release.
 - S4 relationships — merged: `RelationshipsLargeTest` on Kotlin, Go memory and Go SQLite; see
   `docs/go/relationships.md`. Fixed: contact mutations right after a restart were denied on Go
@@ -114,6 +114,8 @@ is merged (server-confirmed contacts; start a `watchContacts` collector only aft
   content. Keep secrets out of logs at the source instead (don't log these protos / wrap secret
   bytes in redacting types where they're handled).
 - S-i uploads: bind each upload to a per-upload pseudonym (a client-held secret), not the account.
+  Done on `feat/upload-pseudonym`: a per-asset secret, its commitment stored instead of an owner, the
+  content Owner hook removed (see go/README.md, Remote content).
 - S-j: Social with private data is Go-server only; the Kotlin server stays for existing Fullhouse use.
 - S-k avatars: accepted for v1 as is.
 - S-l: add a connector cache-clear API in Lockers for account switch.

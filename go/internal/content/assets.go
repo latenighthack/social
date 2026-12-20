@@ -3,6 +3,8 @@ package content
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -45,13 +47,19 @@ func (s *assetService) ReserveAsset(ctx context.Context, req *remotecontentv1.Re
 	if n := len(req.GetSha256()); n != 0 && n != sha256.Size {
 		return nil, status.Error(codes.InvalidArgument, "sha256 must be 32 bytes")
 	}
-	owner := e.owner(ctx)
 	assetID := req.GetAssetId()
+	var commitment string
 	if assetID != "" {
-		if err := e.requireAssetOwner(ctx, assetID, owner); err != nil {
+		c, err := e.requireAssetSecret(ctx, assetID, req.GetUploadSecret())
+		if err != nil {
 			return nil, err
 		}
+		commitment = c
 	} else {
+		if len(req.GetUploadCommitment()) != sha256.Size {
+			return nil, status.Error(codes.InvalidArgument, "upload_commitment must be 32 bytes")
+		}
+		commitment = hex.EncodeToString(req.GetUploadCommitment())
 		assetID = EncodeID(randomBytes(24))
 	}
 	b, err := e.binding(class.Writer)
@@ -61,10 +69,10 @@ func (s *assetService) ReserveAsset(ctx context.Context, req *remotecontentv1.Re
 	now := e.deps.Clock.Now()
 	ttl := class.ReservationTTL
 	rec := &record{
-		AssetID: assetID, Variant: variant, Kind: kindAsset, Class: className, Owner: owner, State: stateReserved,
+		AssetID: assetID, Variant: variant, Kind: kindAsset, Class: className, State: stateReserved,
 		Binding: class.Writer, StagingKey: randomKey("staging"), FinalKey: randomKey("blobs"),
 		MimeType: req.GetMimeType(), DeclaredSize: size, ExpectedSHA: hex.EncodeToString(req.GetSha256()),
-		ExpiresAt: now.Add(ttl).UnixMilli(), CreatedAt: now.UnixMilli(),
+		ExpiresAt: now.Add(ttl).UnixMilli(), CreatedAt: now.UnixMilli(), UploadCommitment: commitment,
 	}
 	if len(req.GetSha256()) == 0 {
 		rec.ExpectedSHA = ""
@@ -97,36 +105,70 @@ func (s *assetService) ReserveAsset(ctx context.Context, req *remotecontentv1.Re
 	return &remotecontentv1.ReserveAssetResponse{AssetId: assetID, Variant: variant, Upload: resp}, nil
 }
 
-func (e *Extension) requireAssetOwner(ctx context.Context, assetID, owner string) error {
-	var stored string
-	err := e.deps.DB.Raw().QueryRowContext(ctx, e.db.rebind(`SELECT owner FROM content_objects WHERE asset_id = ? AND kind = 'asset' LIMIT 1`), assetID).Scan(&stored)
-	if err != nil || stored != owner {
-		return status.Error(codes.NotFound, "asset not found")
+// errAssetNotFound is the one answer for an unknown asset and for a missing or wrong upload secret,
+// so a caller without the secret learns nothing about the asset.
+var errAssetNotFound = status.Error(codes.NotFound, "asset not found")
+
+// uploadCommitmentLabel domain-separates the commitment to an asset's upload secret.
+const uploadCommitmentLabel = "social.remote-content.upload-secret.v1"
+
+// uploadCommitment is the hex commitment stored for a 32-byte upload secret, or "" for any other
+// length (which never matches a stored commitment).
+func uploadCommitment(secret []byte) string {
+	if len(secret) != sha256.Size {
+		return ""
 	}
-	return nil
+	h := sha256.New()
+	h.Write([]byte(uploadCommitmentLabel))
+	h.Write(secret)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s *assetService) load(ctx context.Context, assetID, variant string, ownerOnly bool) (*record, error) {
+// secretMatches compares in constant time; an empty stored commitment (a row written before
+// commitments existed) or a malformed secret never matches.
+func secretMatches(stored, given string) bool {
+	return stored != "" && given != "" && subtle.ConstantTimeCompare([]byte(stored), []byte(given)) == 1
+}
+
+// requireAssetSecret proves the caller holds the asset's upload secret and returns the stored
+// commitment, which further variants of the asset share.
+func (e *Extension) requireAssetSecret(ctx context.Context, assetID string, secret []byte) (string, error) {
+	given := uploadCommitment(secret)
+	var stored string
+	err := e.deps.DB.Raw().QueryRowContext(ctx, e.db.rebind(`SELECT upload_commitment FROM content_objects WHERE asset_id = ? AND kind = 'asset' LIMIT 1`), assetID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !secretMatches(stored, given)) {
+		return "", errAssetNotFound
+	}
+	if err != nil {
+		return "", errInternal
+	}
+	return stored, nil
+}
+
+// load reads an asset variant. With prove set, secret must match the asset's upload commitment;
+// resolve skips the proof because the download side is opaque-locator based.
+func (s *assetService) load(ctx context.Context, assetID, variant string, secret []byte, prove bool) (*record, error) {
 	e := s.e
 	if variant == "" {
 		variant = "original"
 	}
+	given := uploadCommitment(secret)
 	rec, err := e.db.get(ctx, e.deps.DB.Raw(), assetID, variant)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return nil, status.Error(codes.NotFound, "asset not found")
+			return nil, errAssetNotFound
 		}
 		return nil, errInternal
 	}
-	if rec.Kind != kindAsset || (ownerOnly && rec.Owner != e.owner(ctx)) {
-		return nil, status.Error(codes.NotFound, "asset not found")
+	if rec.Kind != kindAsset || (prove && !secretMatches(rec.UploadCommitment, given)) {
+		return nil, errAssetNotFound
 	}
 	return rec, nil
 }
 
 func (s *assetService) FinalizeAsset(ctx context.Context, req *remotecontentv1.FinalizeAssetRequest) (*remotecontentv1.FinalizeAssetResponse, error) {
 	e := s.e
-	rec, err := s.load(ctx, req.GetAssetId(), req.GetVariant(), true)
+	rec, err := s.load(ctx, req.GetAssetId(), req.GetVariant(), req.GetUploadSecret(), true)
 	if err != nil {
 		return nil, err
 	}
@@ -211,12 +253,12 @@ func (s *assetService) verifyAndPromote(ctx context.Context, rec *record, given 
 
 func (s *assetService) ResolveAsset(ctx context.Context, req *remotecontentv1.ResolveAssetRequest) (*remotecontentv1.ResolveAssetResponse, error) {
 	e := s.e
-	rec, err := s.load(ctx, req.GetAssetId(), req.GetVariant(), false)
+	rec, err := s.load(ctx, req.GetAssetId(), req.GetVariant(), nil, false)
 	if err != nil {
 		return nil, err
 	}
 	if rec.State != stateReady {
-		return nil, status.Error(codes.NotFound, "asset not found") // pending assets never resolve
+		return nil, errAssetNotFound // pending assets never resolve
 	}
 	b, err := e.binding(rec.Binding)
 	if err != nil {

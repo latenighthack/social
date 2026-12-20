@@ -11,13 +11,6 @@ import (
 
 var errInternal = status.Error(codes.Internal, "content storage error")
 
-func (e *Extension) owner(ctx context.Context) string {
-	if e.opts.Owner == nil {
-		return ""
-	}
-	return e.opts.Owner(ctx)
-}
-
 func (e *Extension) binding(name string) (Binding, error) {
 	b, ok := e.opts.Bindings[name]
 	if !ok {

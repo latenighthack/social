@@ -162,7 +162,7 @@ class RemoteContentUploaderTest {
         val finalizes = java.util.concurrent.CopyOnWriteArrayList<String>()
         val staged = ConcurrentHashMap<String, ByteArray>()
 
-        override suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, assetId: String?) =
+        override suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, secret: RemoteContentClient.UploadSecret, assetId: String?) =
             ReserveAssetResponse {
                 this.assetId = assetId ?: "asset${counter++}"
                 this.variant = variant
@@ -176,7 +176,11 @@ class RemoteContentUploaderTest {
             staged[upload.url] = bytes
         }
 
-        override suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray): FinalizeAssetResponse {
+        // Upload secrets by asset id, as presented at finalize.
+        val secrets = ConcurrentHashMap<String, List<Byte>>()
+
+        override suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray, secret: RemoteContentClient.UploadSecret): FinalizeAssetResponse {
+            secrets[assetId] = secret.bytes.toList()
             if (staged["put/$assetId/$variant"] == null) throw RpcResponseException("test", "POST", Codes.FAILED_PRECONDITION, "upload is not complete")
             finalizes += "$assetId/$variant"
             return FinalizeAssetResponse { this.assetId = assetId; this.variant = variant; this.sha256 = sha256 }
@@ -191,11 +195,14 @@ class RemoteContentUploaderTest {
         val uploader = RemoteContentUploaderImpl(fake, database, retryIntervalMillis = 10)
         try {
             uploader.prepare(); uploader.start()
-            val reservation = fake.reserveAsset("avatar", "original", 3)
-            val upload = uploader.enqueueAsset(reservation, byteArrayOf(1, 2, 3), byteArrayOf(9))
+            val secret = RemoteContentClient.UploadSecret.generate()
+            val reservation = fake.reserveAsset("avatar", "original", 3, secret)
+            val upload = uploader.enqueueAsset(reservation, secret, byteArrayOf(1, 2, 3), byteArrayOf(9))
             awaitUntil { uploader.watchAssetUpload(upload.assetId, "original").first()?.status == UploadStatus.Completed }
             kotlin.test.assertEquals(listOf("put/asset0/original"), fake.puts.toList())
             kotlin.test.assertEquals(listOf("asset0/original"), fake.finalizes.toList())
+            kotlin.test.assertEquals(secret.bytes.toList(), fake.secrets["asset0"], "finalize must present the asset's secret")
+            kotlin.test.assertEquals("UploadSecret(redacted)", secret.toString())
             kotlin.test.assertNull(PendingAssetUploadStore(database).getPending("asset0", "original"))
         } finally { uploader.stopAndJoin(); database.close() }
     }
@@ -203,25 +210,27 @@ class RemoteContentUploaderTest {
     @Test fun aResumedVariantWhoseBytesWereAcceptedGoesStraightToFinalize() = runBlocking {
         val database = RemoteContentStorage.inMemory("asset-resume"); database.open()
         val fake = FakeRemoteContentClient()
-        val reservation = fake.reserveAsset("avatar", "thumb", 1)
+        val secret = RemoteContentClient.UploadSecret.generate()
+        val reservation = fake.reserveAsset("avatar", "thumb", 1, secret)
         fake.staged[reservation.upload!!.url] = byteArrayOf(4)
         val store = PendingAssetUploadStore(database)
         val uploader = RemoteContentUploaderImpl(fake, database, retryIntervalMillis = 10)
         try {
             uploader.prepare()
             // A previous process had the PUT accepted, then died before finalizing.
-            store.savePending(PendingAssetUpload { assetId = reservation.assetId; variant = "thumb"; upload = reservation.upload; bytes = byteArrayOf(4); uploaded = true })
+            store.savePending(PendingAssetUpload { assetId = reservation.assetId; variant = "thumb"; upload = reservation.upload; bytes = byteArrayOf(4); uploaded = true; uploadSecret = secret.bytes })
             uploader.start()
             awaitUntil { uploader.watchAssetUpload(reservation.assetId, "thumb").first()?.status == UploadStatus.Completed }
             kotlin.test.assertTrue(fake.puts.isEmpty(), "accepted bytes were PUT again")
             kotlin.test.assertEquals(listOf("${reservation.assetId}/thumb"), fake.finalizes.toList())
+            kotlin.test.assertEquals(secret.bytes.toList(), fake.secrets[reservation.assetId], "a resumed finalize must present the persisted secret")
         } finally { uploader.stopAndJoin(); database.close() }
     }
 
     @Test fun aFinalizeThatFindsNoStagedBytesPutsAgain() = runBlocking {
         val database = RemoteContentStorage.inMemory("asset-reput"); database.open()
         val fake = FakeRemoteContentClient()
-        val reservation = fake.reserveAsset("avatar", "original", 1)
+        val reservation = fake.reserveAsset("avatar", "original", 1, RemoteContentClient.UploadSecret.generate())
         val uploader = RemoteContentUploaderImpl(fake, database, retryIntervalMillis = 10)
         try {
             uploader.prepare()

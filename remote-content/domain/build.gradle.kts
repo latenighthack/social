@@ -19,6 +19,8 @@ kotlin {
                 api(projects.socialRuntime)
                 // Durable pending-upload queue.
                 api(libs.ktstore.library)
+                // RNG and SHA-256 for per-asset upload secrets and their commitments.
+                implementation(libs.ktcrypto.library)
                 // Clock for enqueue timestamps.
             }
         }
