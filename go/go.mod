@@ -75,3 +75,5 @@ require (
 )
 
 replace github.com/latenighthack/lockers/go => ../../kitkit/go
+
+replace github.com/latenighthack/ktbuf/go => ../../ktbuf/go
