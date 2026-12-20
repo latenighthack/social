@@ -27,14 +27,17 @@ show the required sequence:
 6. Close the connector and cancel the graph scope. Host then closes its HTTP client and database.
 
 Sign-out and account switch replace the client. Before creating the first client, call
-`account.finishInterruptedSignOut(database, connectorState)`: it finishes a sign-out a crash
-interrupted. `account.signOut(lifecycles)` waits for a connection so pending writes flush, stops
-every lifecycle, clears the client of the account's cached lockers, session and journal while the
-key can still sign, then revokes the key. Then create a new `LockersClient` on the same storage and
-start every lifecycle with it (`signOutSocial`). When changes have not reached the server it throws
-`AccountManager.PendingChangesException` and nothing changes; ask the user before calling again with
-`discardPendingChanges = true`. `serverSessionDestroyed == false` means the server keeps the old
-session and its push registration until expiry: rotate the push token.
+`account.finishInterruptedSignOut(database, connectorState, rpcClient)`: it finishes a sign-out a
+crash interrupted, destroying the old server session (bounded, best effort) while the old key can
+still sign, then revoking that key. `account.signOut(lifecycles)` stops every lifecycle, clears the
+client of the account's cached lockers, session and journal while the key can still sign, then
+revokes the key. The clear first waits, bounded, for pending writes to settle; offline with nothing
+pending it goes ahead. Then create a new `LockersClient` on the same storage and start every
+lifecycle with it (`signOutSocial`). When writes are still pending it throws
+`AccountManager.PendingChangesException`, restarts the lifecycles on the same client and changes
+nothing else; ask the user before calling again with `discardPendingChanges = true`.
+`serverSessionDestroyed == false` (from either call) means the server keeps the old session and its
+push registration until expiry: rotate the push token.
 
 `start` is idempotent for the same client. Await shutdown before replacing a client. Flow collectors
 belong to their callers; cancel UI collections with the screen lifetime. Local drafts, pending

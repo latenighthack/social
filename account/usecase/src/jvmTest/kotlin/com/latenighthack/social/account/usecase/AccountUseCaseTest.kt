@@ -1,5 +1,6 @@
 package com.latenighthack.social.account.usecase
 
+import com.latenighthack.ktbuf.net.RpcClient
 import com.latenighthack.lockers.common.v1.RoomId
 import com.latenighthack.lockers.connector.LockersClient
 import com.latenighthack.ktstore.Database
@@ -40,7 +41,8 @@ private class FakeAccountManager : AccountManager {
         hasAccount = false
         return AccountManager.SignOutResult(serverSessionDestroyed = !pendingChanges)
     }
-    override suspend fun finishInterruptedSignOut(database: Database, connectorState: KeyValueStore) = null
+    override suspend fun finishInterruptedSignOut(database: Database, connectorState: KeyValueStore, rpcClient: RpcClient) =
+        null
     override suspend fun exportIdentity(): AccountManager.Identity =
         AccountManager.Identity(ByteArray(33), ByteArray(32))
 }

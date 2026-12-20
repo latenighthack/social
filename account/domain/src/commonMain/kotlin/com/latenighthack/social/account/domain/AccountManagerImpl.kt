@@ -17,6 +17,7 @@ import com.latenighthack.ktcrypto.Secp256r1KeyPair
 import com.latenighthack.ktcrypto.encode
 import com.latenighthack.ktcrypto.fromPrivateKey
 import com.latenighthack.ktcrypto.generate
+import com.latenighthack.ktbuf.net.RpcClient
 import com.latenighthack.ktbuf.net.RpcResponseException
 import com.latenighthack.ktbuf.proto.Codes
 import com.latenighthack.ktstore.Database
@@ -26,9 +27,9 @@ import com.latenighthack.lockers.common.v1.LockScope
 import com.latenighthack.lockers.common.v1.LockScopeKind
 import com.latenighthack.lockers.common.v1.LockerId
 import com.latenighthack.lockers.common.v1.RoomId
-import com.latenighthack.lockers.connector.AccountClearResult
 import com.latenighthack.lockers.connector.LockersClient
 import com.latenighthack.lockers.connector.PendingWritesException
+import com.latenighthack.lockers.connector.StreamConnectionState
 import com.latenighthack.lockers.connector.StreamFatalError
 import com.latenighthack.lockers.connector.TypedLockerClient
 import com.latenighthack.social.account.domain.AccountManager.Lifecycle
@@ -51,16 +52,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.TimeSource
 
 /**
  * The account. It owns the identity key (persisted as a typed [AccountRecord] in its own
@@ -68,7 +65,7 @@ import kotlin.time.TimeSource
  * [start], locks/loads the private room, and mirrors the session id into the synced
  * [AccountState]. Its key material is handed to the client through an [AccountKeySource]
  * wrapping this manager (the manager itself does not implement the connector interfaces).
- * [signOutWaitMillis] bounds each wait of [signOut] for a connection and for writes to flush.
+ * [signOutWaitMillis] bounds how long [signOut] waits for pending writes to settle.
  */
 class AccountManagerImpl(
     private val keyValueStore: KeyValueStore,
@@ -153,14 +150,18 @@ class AccountManagerImpl(
         signOutMutex.withLock { signOutLocked(managers.filter { it !== this@AccountManagerImpl }, discardPendingChanges) }
     }
 
-    override suspend fun finishInterruptedSignOut(database: Database, connectorState: KeyValueStore): SignOutResult? =
-        signOutMutex.withLock {
-            if (keyValueStore.get(SIGN_OUT_PENDING_KEY, ::rawBytes) == null) return@withLock null
-            LockersClient.clearLocalState(database, connectorState)
-            revokeSession()
-            keyValueStore.delete<ByteArray>(SIGN_OUT_PENDING_KEY)
-            SignOutResult(serverSessionDestroyed = false)
-        }
+    override suspend fun finishInterruptedSignOut(
+        database: Database,
+        connectorState: KeyValueStore,
+        rpcClient: RpcClient,
+    ): SignOutResult? = signOutMutex.withLock {
+        val marker = keyValueStore.get(SIGN_OUT_PENDING_KEY, ::rawBytes) ?: return@withLock null
+        // Before the revocation, so the old account key still signs the server's session destroy.
+        val cleared = LockersClient.clearLocalState(database, connectorState, rpcClient, AccountKeySource(this))
+        revokeSession()
+        keyValueStore.delete<ByteArray>(SIGN_OUT_PENDING_KEY)
+        SignOutResult(cleared.serverSessionDestroyed || marker.contentEquals(SIGN_OUT_DESTROYED))
+    }
 
     override fun start(lockers: LockersClient) = run { socialTelemetry.event("account", "start"); (run observedOperation@ {
         startedClient = lockers
@@ -184,49 +185,30 @@ class AccountManagerImpl(
 
     private suspend fun signOutLocked(managers: List<DomainLifecycle>, discard: Boolean): SignOutResult {
         val client = startedClient ?: return revokeSession().let { SignOutResult(serverSessionDestroyed = false) }
-        // Writes flush only while connected. Offline, nothing is stopped and the account stays.
-        if (!discard && withTimeoutOrNull(signOutWaitMillis.milliseconds) { client.awaitConnected() } == null) {
-            throw PendingChangesException(offline = true, inFlightWrites = 0, unresolvedWrites = 0)
-        }
         managers.forEach { it.stop() }
         managers.forEach { it.stopAndJoin() }
         runner.stopAndJoin()
-        keyValueStore.save(SIGN_OUT_PENDING_KEY, byteArrayOf(1), ::rawBytes)
+        keyValueStore.save(SIGN_OUT_PENDING_KEY, SIGN_OUT_CLEARING, ::rawBytes)
+        // With the managers stopped no new write starts, so only writes already pending can refuse
+        // the clear. Offline with nothing pending, it proceeds and revokes the session locally.
         val cleared = try {
-            clearWhenFlushed(client, discard)
+            client.clearForAccountSwitch(
+                discardPending = discard,
+                awaitSettledMillis = if (discard) 0 else signOutWaitMillis,
+            )
         } catch (pending: PendingWritesException) {
             keyValueStore.delete<ByteArray>(SIGN_OUT_PENDING_KEY)
             start(client)
             managers.forEach { it.start(client) }
-            throw PendingChangesException(false, pending.inFlightWrites, pending.unresolvedWrites, pending)
+            throw PendingChangesException(client.isOffline(), pending.inFlightWrites, pending.unresolvedWrites, pending)
         }
         // The client is spent: the next start must bring a new one.
         startedClient = null
+        // The connector no longer records the session; keep whether its destroy was confirmed.
+        if (cleared.serverSessionDestroyed) keyValueStore.save(SIGN_OUT_PENDING_KEY, SIGN_OUT_DESTROYED, ::rawBytes)
         revokeSession()
         keyValueStore.delete<ByteArray>(SIGN_OUT_PENDING_KEY)
         return SignOutResult(cleared.serverSessionDestroyed)
-    }
-
-    /**
-     * Clears [client] once the connector reports no pending writes, retrying within the bound. The
-     * connector exposes no signal for in-flight writes finishing, so retries back off between
-     * attempts; each attempt first waits for a connection, without which nothing can flush.
-     */
-    private suspend fun clearWhenFlushed(client: LockersClient, discard: Boolean): AccountClearResult {
-        if (discard) return client.clearForAccountSwitch(discardPending = true)
-        val deadline = TimeSource.Monotonic.markNow() + signOutWaitMillis.milliseconds
-        var pause = SIGN_OUT_RETRY_MILLIS.milliseconds
-        while (true) {
-            try {
-                return client.clearForAccountSwitch()
-            } catch (pending: PendingWritesException) {
-                val remaining = -deadline.elapsedNow()
-                if (!remaining.isPositive()) throw pending
-                withTimeoutOrNull(remaining) { client.awaitConnected() }
-                delay(minOf(pause, -deadline.elapsedNow()).coerceAtLeast(0.milliseconds))
-                pause = minOf(pause * 2, SIGN_OUT_MAX_RETRY_MILLIS.milliseconds)
-            }
-        }
     }
 
     // --- key material (owned here; AccountKeySource forwards to these) ---
@@ -466,11 +448,17 @@ class AccountManagerImpl(
         const val SCHEMA_VERSION = 1
         const val ACCOUNT_RECORD_KEY = "account_record"
 
-        /** Present from just before a sign-out clears the client until its key is revoked. */
+        /**
+         * Present from just before a sign-out clears the client until its key is revoked. It holds
+         * [SIGN_OUT_CLEARING], or [SIGN_OUT_DESTROYED] once the clear confirmed the server destroyed
+         * the session, which the connector no longer records after its wipe.
+         */
         const val SIGN_OUT_PENDING_KEY = "sign_out_pending"
-        const val SIGN_OUT_RETRY_MILLIS = 50L
-        const val SIGN_OUT_MAX_RETRY_MILLIS = 1_000L
+        val SIGN_OUT_CLEARING = byteArrayOf(1)
+        val SIGN_OUT_DESTROYED = byteArrayOf(2)
     }
 }
 
 private fun rawBytes(bytes: ByteArray): ByteArray = bytes
+
+private fun LockersClient.isOffline() = connection.value !is StreamConnectionState.Connected

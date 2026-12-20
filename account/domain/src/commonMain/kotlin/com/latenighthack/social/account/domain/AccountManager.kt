@@ -1,5 +1,6 @@
 package com.latenighthack.social.account.domain
 
+import com.latenighthack.ktbuf.net.RpcClient
 import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.lockers.common.v1.RoomId
@@ -44,15 +45,17 @@ interface AccountManager : AccountSession {
     /**
      * Sign out, clearing everything the lockers client cached for this account first.
      *
-     * Unless [discardPendingChanges], it first waits (bounded) for the client to connect so pending
-     * writes can flush. Then it stops [managers] and itself, clears the client it was started with
-     * while the account key can still sign the server's session destroy, and revokes the key. A
+     * It stops [managers] and itself, which cancels their in-flight commands, then clears the client
+     * it was started with while the account key can still sign the server's session destroy, and
+     * revokes the key. Unless [discardPendingChanges], the clear first waits (bounded) for writes
+     * still pending to settle. Offline with nothing pending it proceeds, and the session is revoked
+     * on this device only. A
      * marker persisted for the duration makes [finishInterruptedSignOut] complete a sign-out that
      * a crash interrupted.
      *
-     * Throws [PendingChangesException] when writes could not flush (offline, or still in flight at
-     * the bound): nothing was cleared, the account stays signed in and [managers] run again on the
-     * same client. Ask the user, then call again with [discardPendingChanges] to drop those writes.
+     * Throws [PendingChangesException] when writes were still pending at the bound: nothing was
+     * cleared, the account stays signed in and [managers] run again on the same client. Ask the user,
+     * then call again with [discardPendingChanges] to drop those writes.
      *
      * On success the client is unusable: the host builds a new `LockersClient` on the same storage
      * and starts the managers on it. A manager that was never started has no client to clear; then
@@ -65,11 +68,15 @@ interface AccountManager : AccountSession {
 
     /**
      * Finish a sign-out that a crash interrupted, before the host creates its client on
-     * [database] and [connectorState]: wipes the connector's state for the old account and revokes
-     * its key. Returns null when no sign-out was in progress. The server session cannot be destroyed
-     * from here, so the result always reports it as not destroyed.
+     * [database] and [connectorState]: destroys the old account's server session through
+     * [rpcClient] (best effort and bounded), wipes the connector's state for it and revokes its key.
+     * Returns null when no sign-out was in progress.
      */
-    suspend fun finishInterruptedSignOut(database: Database, connectorState: KeyValueStore): SignOutResult?
+    suspend fun finishInterruptedSignOut(
+        database: Database,
+        connectorState: KeyValueStore,
+        rpcClient: RpcClient,
+    ): SignOutResult?
 
     /**
      * Export the account's identity — its 33-byte compressed account id and its raw private key — so
@@ -98,9 +105,9 @@ interface AccountManager : AccountSession {
     data class SignOutResult(val serverSessionDestroyed: Boolean)
 
     /**
-     * Thrown by [signOut] when writes have not reached the server: the client stayed [offline]
-     * throughout the bounded wait, or the connector still counted [inFlightWrites] caller writes or
-     * [unresolvedWrites] ratchet writes. Nothing was cleared and the account stays signed in.
+     * Thrown by [signOut] when writes have not reached the server: at the end of the bounded wait
+     * the connector still counted [inFlightWrites] caller writes or [unresolvedWrites] ratchet
+     * writes, and the client was [offline] or not. Nothing was cleared and the account stays signed in.
      */
     class PendingChangesException(
         val offline: Boolean,
