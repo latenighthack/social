@@ -20,6 +20,10 @@ import com.latenighthack.lockers.connector.RoomReadAuthority
  * As the [RoomReadAuthority] it proves ownership of the account room, which is ROOM-locked to the
  * account key, for any scope in it. The Go server serves the account room's keyspaces only to
  * that proof (docs/keyspaces.md); every other room's requests go out unchanged.
+ *
+ * Only the owner-only keyspaces (1, 2, 8 and 10, as in `go/social/access.go`) and whole-room reads,
+ * which the server would answer with those keyspaces left out, require an attestation; the
+ * connector holds those reads until the session is open. Open keyspaces are read at once.
  */
 class AccountKeySource(
     private val account: AccountManagerImpl,
@@ -46,4 +50,12 @@ class AccountKeySource(
                 signingVersion = 2,
             )
         }
+
+    override fun requiresAttestation(room: RoomId, keyspace: LockerKeyspace?): Boolean =
+        keyspace == null || keyspace.value in OWNER_ONLY_KEYSPACES
+
+    private companion object {
+        // Account state, profile secrets, account rooms and contacts: see docs/keyspaces.md.
+        val OWNER_ONLY_KEYSPACES = setOf(1L, 2L, 8L, 10L)
+    }
 }

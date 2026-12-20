@@ -58,8 +58,8 @@ passkey and secret-storage adapters.
 Pending / external:
 - Owner-only reads (branch `go/owner-only`): `social.AccessPolicy` makes keyspaces 1, 2, 8, 10 (account
   room) owner-only on Go; `AccountKeySource`/`ProfileKeySource` are the connector's `RoomReadAuthority`;
-  S1 (c) asserts denial on Go. Merged. Needs a lockers release with the connector hook (local
-  Fullhouse `lockers 0.1.22-fh.40ddfb1dd68c829e2f41`); Fullhouse's own `LockersClient.create` needs
+  S1 (c) asserts denial on Go. Merged. Needs a lockers release with the connector hook and the
+  owner-read session wait (kitkit 6e18e84; local Fullhouse `lockers 0.1.22-fh.3dc366da93c77a90c925`); Fullhouse's own `LockersClient.create` needs
   `readAuthority` to talk to Go; the connector has no cache-clear API for account switch yet.
   Decisions (user): a new account is Ready only after its private room is locked; restore treats
   PERMISSION_DENIED as "no account" (nothing is persisted on that path).
@@ -77,11 +77,9 @@ Pending / external:
   no avatar watch use case, content keys visible in generated `toString()` until the redaction release.
 - S4 relationships — merged: `RelationshipsLargeTest` on Kotlin, Go memory and Go SQLite; see
   `docs/go/relationships.md`. Fixed: contact mutations right after a restart were denied on Go
-  (unattested read before the session opened); the root cause is in the connector's
-  `OwnerReadAttestor`; Lockers is fixing it (reads wait for a session; new
-  `RoomReadAuthority.requiresAttestation`). When it lands: override `requiresAttestation` → true only
-  for keyspaces 1, 2, 8, 10 in `AccountKeySource`/`ProfileKeySource`, then drop the
-  `ContactsManagerImpl` session wait. Open: a block is client-only and does not stop the blocked
+  (unattested read before the session opened); fixed in the connector (kitkit dafe17b: attested reads
+  wait for a session). `AccountKeySource`/`ProfileKeySource` override `requiresAttestation` → true only
+  for keyspaces 1, 2, 8, 10 and whole-room reads; the `ContactsManagerImpl` session wait is gone. Open: a block is client-only and does not stop the blocked
   profile reading public disclosures (needs audience-scoped encrypted disclosures); profile keys cannot
   rotate (the key is the identity); `rooms.createGroup` right after restart fails until profiles load.
 - S5 slowpostd composition: waiting on the owner's review of the slowpostd plan.
