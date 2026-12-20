@@ -88,3 +88,10 @@ Pending / external:
   profile reading public disclosures (needs audience-scoped encrypted disclosures); profile keys cannot
   rotate (the key is the identity); `rooms.createGroup` right after restart fails until profiles load.
 - S5 slowpostd composition: waiting on the owner's review of the slowpostd plan.
+
+## Release hold (2026-12-20)
+Owner instruction: everything stays local-only (no pushes, tags or publishes for any repo) until every
+open decision for ktcrypto, ktbuf, lockers and social is settled. The consolidated list is
+`kitkit/docs/go/OPEN-DECISIONS.md`; Social's items are S-a … S-n there. Social builds lockers and
+ktbuf from local checkouts (`go/go.mod` replaces; fh workspace for Kotlin). `ContactsManager.isLoaded`
+is merged (server-confirmed contacts; start a `watchContacts` collector only after it turns true).
