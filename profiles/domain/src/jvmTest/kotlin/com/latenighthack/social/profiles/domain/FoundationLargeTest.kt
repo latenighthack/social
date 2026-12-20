@@ -31,6 +31,7 @@ import com.latenighthack.ktbuf.net.RpcResponse
 import com.latenighthack.ktbuf.net.RpcServerStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -39,6 +40,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.util.Collections
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -205,6 +207,50 @@ class FoundationLargeTest {
 
             reconnected.close()
             first.close()
+        }
+
+    @Test(timeout = 60_000)
+    fun `profiles are loaded only once the server's profiles are listed`() =
+        runSocialServerTest { server ->
+            withContext(Dispatchers.Default) {
+                val first = device(server.rpcClient)
+                first.createAccount()
+                val profile = first.profiles.createProfile("Alice")
+                val identity = first.account.exportIdentity().privateKey
+
+                // Each device starts with an empty cache and records, each time isLoaded turns true,
+                // the profile list read at that moment. One restores the account; the other already
+                // holds its key, so the account is Ready before the session opens. Their first second
+                // of room snapshots fails, as when a session is replaced mid-hydration: the cache
+                // then stays empty until a retry succeeds.
+                val restoredNetwork = FlakySnapshots(server.rpcClient)
+                val restartedNetwork = FlakySnapshots(server.rpcClient)
+                val restored = Device(restoredNetwork)
+                val restarted = Device(restartedNetwork, Persistence(accountKeys = first.persistence.accountKeys))
+                for ((device, network) in listOf(restored to restoredNetwork, restarted to restartedNetwork)) {
+                    val seen = Collections.synchronizedList(mutableListOf<Pair<Boolean, List<ProfileId>>>())
+                    val watcher = launch(Dispatchers.Unconfined) {
+                        device.profiles.isLoaded.collect { loaded -> seen += loaded to device.profiles.getProfileList().first() }
+                    }
+                    device.open()
+                    if (device === restored) device.account.restoreAccount(identity)
+                    device.ready()
+                    delay(1_000)
+                    network.failing = false
+                    withTimeout(30_000) { while (synchronized(seen) { seen.none { it.first } }) delay(10) }
+                    watcher.cancelAndJoin()
+
+                    val loaded = synchronized(seen) { seen.filter { it.first } }
+                    assertTrue(loaded.all { it.second == listOf(profile) }, "isLoaded turned true before the profile was listed: $seen")
+                    assertEquals(listOf(profile), device.profiles.getProfileList().first())
+
+                    // Stopping resets it.
+                    device.profiles.stop()
+                    assertFalse(device.profiles.isLoaded.value)
+                    device.close()
+                }
+                first.close()
+            }
         }
 
     @Test(timeout = 60_000)
@@ -503,6 +549,24 @@ class FoundationLargeTest {
         }
 
         private fun unavailable() = RpcResponseException(path = "test", verb = "POST", code = Codes.UNAVAILABLE, errorMessage = "offline")
+    }
+
+    /** Fails every room snapshot read with UNAVAILABLE while [failing]. */
+    private class FlakySnapshots(private val delegate: RpcClient) : RpcClient {
+        @Volatile var failing = true
+
+        override suspend fun unaryCall(method: RpcMethodSpecifier, headers: Map<String, String>, request: ByteArray): RpcResponse {
+            if (failing && method.methodName in setOf("SubscribeAndSnapshot", "GetAllLockers")) {
+                throw RpcResponseException(path = "test", verb = "POST", code = Codes.UNAVAILABLE, errorMessage = "snapshot unavailable")
+            }
+            return delegate.unaryCall(method, headers, request)
+        }
+
+        override suspend fun serverStreamingCall(
+            method: RpcMethodSpecifier,
+            block: suspend RpcServerStream.() -> Unit,
+            readyCallback: () -> Unit,
+        ) = delegate.serverStreamingCall(method, block, readyCallback)
     }
 
     private companion object {

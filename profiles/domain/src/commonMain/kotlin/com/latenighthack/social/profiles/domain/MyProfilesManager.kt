@@ -57,9 +57,12 @@ interface MyProfilesManager {
     suspend fun hasProfileCached(): Boolean
 
     /**
-     * Whether the initial profile load from the account room has completed for the current session
-     * (false until the account is Ready and its profiles have been read). Lets callers tell "no
-     * profiles yet" apart from "not loaded yet".
+     * Whether the current account's profiles have been confirmed with the server at least once since
+     * [start] or the last account change: false until the account is Ready and the server snapshots of
+     * its account room and of each profile's room have been applied, and reset to false on [stop],
+     * sign-out and account change. By the time it turns true, [getProfileList] already holds every
+     * profile the server had, so an empty list then means "no profiles" rather than "not loaded yet".
+     * Offline it stays false while cached profiles remain usable; see [hasProfileCached].
      */
     val isLoaded: StateFlow<Boolean>
 
