@@ -120,10 +120,12 @@ class AvatarsManagerImpl(
         ) + 1
 
         // The asset id is server-minted, so reserve before encrypting: the AAD binds it. The
-        // ciphertext size is known up front (nonce ‖ ciphertext ‖ tag).
+        // ciphertext size is known up front (nonce ‖ ciphertext ‖ tag). The upload is bound to a
+        // fresh per-asset secret, never to the account.
+        val secret = RemoteContentClient.UploadSecret.generate()
         var assetId: String? = null
         val reservations = stripped.map { (name, bytes) ->
-            client.reserveAsset(MEDIA_CLASS, name, (bytes.size + GCM_OVERHEAD).toLong(), assetId).also { assetId = it.assetId }
+            client.reserveAsset(MEDIA_CLASS, name, (bytes.size + GCM_OVERHEAD).toLong(), secret, assetId).also { assetId = it.assetId }
         }
         val id = reservations.first().assetId
         val sealed = stripped.zip(reservations).map { (variant, reservation) ->
@@ -132,7 +134,7 @@ class AvatarsManagerImpl(
             val ciphertext = AES.GCM.encrypt(AESSymmetricKey.decodeKey(key), bytes, aad(id, name, revision))
             check(ciphertext.size == bytes.size + GCM_OVERHEAD) { "unexpected AES-GCM framing" }
             val digest = SHA256.digest(ciphertext)
-            uploader.enqueueAsset(reservation, ciphertext, digest)
+            uploader.enqueueAsset(reservation, secret, ciphertext, digest)
             Profile.DisclosurePayload.Avatar.EncryptedVariant(
                 variant = name,
                 contentKey = key,

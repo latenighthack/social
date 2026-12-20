@@ -7,6 +7,10 @@ import com.latenighthack.social.runtime.measure
 import com.latenighthack.social.observability.*
 
 import com.latenighthack.ktbuf.net.RpcClient
+import com.latenighthack.ktcrypto.RNG
+import com.latenighthack.ktcrypto.SHA256
+import com.latenighthack.ktcrypto.digest
+import com.latenighthack.ktcrypto.randomBytes
 import com.latenighthack.social.remotecontent.v1.ContentId
 import com.latenighthack.social.remotecontent.v1.CreateContentRequest
 import com.latenighthack.social.remotecontent.v1.FinalizeAssetRequest
@@ -89,11 +93,28 @@ interface RemoteContentClient {
     suspend fun upload(bytes: ByteArray, mimeType: String?): CreatedContent
 
     /**
-     * RemoteAssets: reserves [variant] of an asset in [mediaClass] for exactly [sizeBytes] bytes and
-     * returns its opaque id with a scoped, expiring upload capability. Pass [assetId] to add a variant
-     * to an asset this caller reserved. No MIME type is sent: the bytes are opaque ciphertext.
+     * An asset's upload secret: the per-asset pseudonym its uploads are bound to instead of the
+     * account. Reserving a new asset sends only a commitment to it; finalizing a variant and reserving
+     * a further variant present the secret, and the service answers anyone without it as if the asset
+     * did not exist. [generate] a new one for every asset, so two assets cannot be linked, and keep it
+     * until every variant is finalized. Never log it: [toString] is redacted.
      */
-    suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, assetId: String? = null): ReserveAssetResponse
+    class UploadSecret internal constructor(internal val bytes: ByteArray) {
+        override fun toString(): String = "UploadSecret(redacted)"
+
+        companion object {
+            /** A fresh random secret for one asset. */
+            suspend fun generate(): UploadSecret = UploadSecret(RNG.randomBytes(UPLOAD_SECRET_BYTES))
+        }
+    }
+
+    /**
+     * RemoteAssets: reserves [variant] of an asset in [mediaClass] for exactly [sizeBytes] bytes and
+     * returns its opaque id with a scoped, expiring upload capability. Without [assetId] this reserves
+     * a new asset bound to [secret]; with it, it adds a variant to that asset, which needs the
+     * asset's [secret]. No MIME type is sent: the bytes are opaque ciphertext.
+     */
+    suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, secret: UploadSecret, assetId: String? = null): ReserveAssetResponse
 
     /**
      * Sends [bytes] to a reserved capability (a service URL or a presigned store URL) with the
@@ -101,8 +122,11 @@ interface RemoteContentClient {
      */
     suspend fun putAsset(upload: UploadCapability, bytes: ByteArray)
 
-    /** Verifies and pins the uploaded bytes against [sha256]. Idempotent for the same digest. */
-    suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray): FinalizeAssetResponse
+    /**
+     * Verifies and pins the uploaded bytes against [sha256], proving the reservation with the
+     * asset's [secret]. Idempotent for the same digest.
+     */
+    suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray, secret: UploadSecret): FinalizeAssetResponse
 
     /** The delivery URL of a finalized variant (application, CDN or signed URL) and its digest. */
     suspend fun resolveAsset(assetId: String, variant: String): ResolveAssetResponse
@@ -182,13 +206,25 @@ class RemoteContentClientImpl(
         }) }
 
 
-    override suspend fun reserveAsset(mediaClass: String, variant: String, sizeBytes: Long, assetId: String?): ReserveAssetResponse =
+    override suspend fun reserveAsset(
+        mediaClass: String,
+        variant: String,
+        sizeBytes: Long,
+        secret: RemoteContentClient.UploadSecret,
+        assetId: String?,
+    ): ReserveAssetResponse =
         socialTelemetry.measure("remote_content", "reserveAsset") {
+            // A new asset is bound to the commitment; a further variant proves the secret itself.
+            val commitment = if (assetId == null) SHA256.digest(UPLOAD_COMMITMENT_LABEL.encodeToByteArray() + secret.bytes) else null
             assets.reserveAsset(ReserveAssetRequest {
                 this.mediaClass = mediaClass
                 this.variant = variant
                 this.sizeBytes = sizeBytes
-                this.assetId = assetId.orEmpty()
+                if (commitment != null) uploadCommitment = commitment
+                if (assetId != null) {
+                    this.assetId = assetId
+                    uploadSecret = secret.bytes
+                }
             })
         }
 
@@ -211,12 +247,18 @@ class RemoteContentClientImpl(
             Unit
         } }
 
-    override suspend fun finalizeAsset(assetId: String, variant: String, sha256: ByteArray): FinalizeAssetResponse =
+    override suspend fun finalizeAsset(
+        assetId: String,
+        variant: String,
+        sha256: ByteArray,
+        secret: RemoteContentClient.UploadSecret,
+    ): FinalizeAssetResponse =
         socialTelemetry.measure("remote_content", "finalizeAsset") {
             assets.finalizeAsset(FinalizeAssetRequest {
                 this.assetId = assetId
                 this.variant = variant
                 this.sha256 = sha256
+                uploadSecret = secret.bytes
             })
         }
 
@@ -250,3 +292,7 @@ class RemoteContentClientImpl(
 }
 
 private const val MAX_TRANSFER_BYTES = 16 * 1024 * 1024
+private const val UPLOAD_SECRET_BYTES = 32
+
+// Domain label of the commitment to an upload secret; the service computes the same value.
+private const val UPLOAD_COMMITMENT_LABEL = "social.remote-content.upload-secret.v1"

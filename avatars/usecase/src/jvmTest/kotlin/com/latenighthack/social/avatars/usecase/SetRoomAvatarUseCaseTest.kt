@@ -6,6 +6,7 @@ import com.latenighthack.lockers.common.v1.RoomId
 import com.latenighthack.lockers.connector.LockersClient
 import com.latenighthack.social.profiles.v1.ProfileId
 import com.latenighthack.social.remotecontent.domain.AssetUpload
+import com.latenighthack.social.remotecontent.domain.RemoteContentClient
 import com.latenighthack.social.remotecontent.domain.RemoteContentUploader
 import com.latenighthack.social.remotecontent.domain.Upload
 import com.latenighthack.social.remotecontent.domain.UploadStatus
@@ -34,7 +35,12 @@ class SetRoomAvatarUseCaseTest {
 
         override fun watchUploads(): Flow<List<Upload>> = flowOf(emptyList())
         override fun watchUpload(contentId: ContentId): Flow<Upload?> = flowOf(null)
-        override suspend fun enqueueAsset(reservation: ReserveAssetResponse, bytes: ByteArray, sha256: ByteArray): AssetUpload = error("unused")
+        override suspend fun enqueueAsset(
+            reservation: ReserveAssetResponse,
+            secret: RemoteContentClient.UploadSecret,
+            bytes: ByteArray,
+            sha256: ByteArray,
+        ): AssetUpload = error("unused")
         override fun watchAssetUpload(assetId: String, variant: String): Flow<AssetUpload?> = error("unused")
     }
 

@@ -113,12 +113,18 @@ interface RemoteContentUploader {
 
     /**
      * RemoteAssets: durably queues [bytes] for a variant reserved with
-     * [RemoteContentClient.reserveAsset] and returns without waiting. The background loop PUTs them
-     * to the reservation's capability, then finalizes with [sha256]. It resumes after a restart: it
-     * PUTs again while the server has not accepted the bytes, and an already finalized variant (a
-     * duplicate finalize) counts as success. [UploadStatus.Completed] means finalized.
+     * [RemoteContentClient.reserveAsset] under [secret] and returns without waiting. The background
+     * loop PUTs them to the reservation's capability, then finalizes with [sha256] and [secret]. The
+     * secret is persisted with the queued bytes so it survives a restart: it PUTs again while the
+     * server has not accepted the bytes, and an already finalized variant (a duplicate finalize)
+     * counts as success. [UploadStatus.Completed] means finalized.
      */
-    suspend fun enqueueAsset(reservation: ReserveAssetResponse, bytes: ByteArray, sha256: ByteArray): AssetUpload
+    suspend fun enqueueAsset(
+        reservation: ReserveAssetResponse,
+        secret: RemoteContentClient.UploadSecret,
+        bytes: ByteArray,
+        sha256: ByteArray,
+    ): AssetUpload
 
     /** A single asset variant's status, or null if it is unknown to this session. */
     fun watchAssetUpload(assetId: String, variant: String): Flow<AssetUpload?>
@@ -224,7 +230,12 @@ class RemoteContentUploaderImpl(
         }
     }
 
-    override suspend fun enqueueAsset(reservation: ReserveAssetResponse, bytes: ByteArray, sha256: ByteArray): AssetUpload =
+    override suspend fun enqueueAsset(
+        reservation: ReserveAssetResponse,
+        secret: RemoteContentClient.UploadSecret,
+        bytes: ByteArray,
+        sha256: ByteArray,
+    ): AssetUpload =
         socialTelemetry.measure("remote_content", "enqueueAsset") { withSession {
             val capability = requireNotNull(reservation.upload) { "reservation has no upload capability" }
             require(capability.maxBytes <= 0 || bytes.size <= capability.maxBytes) { "upload exceeds the reserved size" }
@@ -239,6 +250,8 @@ class RemoteContentUploaderImpl(
                     this.upload = capability
                     this.bytes = bytes
                     this.sha256 = sha256
+                    // Persisted so a resumed upload can still finalize. Never interpolate this row.
+                    uploadSecret = secret.bytes
                     ownerAccountId = owner
                     createdAtMillis = Clock.System.now().toEpochMilliseconds()
                 })
@@ -414,7 +427,7 @@ class RemoteContentUploaderImpl(
                         row = row.copy(uploaded = true)
                         assetStore.savePending(row)
                     }
-                    client.finalizeAsset(row.assetId, row.variant, row.sha256)
+                    client.finalizeAsset(row.assetId, row.variant, row.sha256, RemoteContentClient.UploadSecret(row.uploadSecret))
                 }
                 session?.requireOperationOwner()
                 assetStore.deletePending(row.assetId, row.variant)
