@@ -60,7 +60,8 @@ Pending / external:
   room) owner-only on Go; `AccountKeySource`/`ProfileKeySource` are the connector's `RoomReadAuthority`;
   S1 (c) asserts denial on Go. Merged. Needs a lockers release with the connector hook and the
   owner-read session wait (kitkit 6e18e84; local Fullhouse `lockers 0.1.22-fh.3dc366da93c77a90c925`); Fullhouse's own `LockersClient.create` needs
-  `readAuthority` to talk to Go; the connector has no cache-clear API for account switch yet.
+  `readAuthority` to talk to Go. Account switch clears the connector (S-l; branch `feat/account-clear`,
+  kitkit f5622fe, local Fullhouse `lockers 0.1.22-fh.78fb16c2cf61c139d959`); needs a lockers release.
   Decisions (user): a new account is Ready only after its private room is locked; restore treats
   PERMISSION_DENIED as "no account" (nothing is persisted on that path).
 - Done: login and content expiry run on `HostDeps.Owned`.
@@ -118,7 +119,9 @@ is merged (server-confirmed contacts; start a `watchContacts` collector only aft
   content Owner hook removed (see go/README.md, Remote content).
 - S-j: Social with private data is Go-server only; the Kotlin server stays for existing Fullhouse use.
 - S-k avatars: accepted for v1 as is.
-- S-l: add a connector cache-clear API in Lockers for account switch.
+- S-l: add a connector cache-clear API in Lockers for account switch. Adopted on `feat/account-clear`:
+  sign-out clears the client before revoking the key, refuses while changes are unsent unless
+  discarded, and a persisted marker finishes an interrupted sign-out on launch.
 - S-m: Fullhouse readAuthority waits until Fullhouse moves to the Go server.
 - S-n: Social owns the owner-only keyspace list (keyspace 40 stays in it).
 - Label 8 (Slowpost letters) is frozen.

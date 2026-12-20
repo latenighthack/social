@@ -7,12 +7,14 @@ import com.latenighthack.ktstore.Database
 import com.latenighthack.ktstore.InMemoryKeyValueStoreDelegate
 import com.latenighthack.ktstore.InMemoryStoreDelegate
 import com.latenighthack.ktstore.KeyValueStore
+import com.latenighthack.ktstore.TransactionMode
 import com.latenighthack.lockers.common.v1.LockerId
 import com.latenighthack.lockers.common.v1.LockerKeyspace
 import com.latenighthack.lockers.common.v1.Version
 import com.latenighthack.lockers.connector.ConnectorStorage
 import com.latenighthack.lockers.connector.LockerWriteException
 import com.latenighthack.lockers.connector.LockersClient
+import com.latenighthack.lockers.connector.LockersClientClearedException
 import com.latenighthack.social.account.domain.AccountKeySource
 import com.latenighthack.social.account.domain.AccountManager
 import com.latenighthack.social.account.domain.AccountManager.Lifecycle
@@ -24,7 +26,16 @@ import com.latenighthack.social.profiles.v1.ProfileId
 import com.latenighthack.social.profiles.v1.ProfileSource
 import com.latenighthack.social.profiles.v1.fromByteArray
 import com.latenighthack.social.profiles.v1.toByteArray
+import com.latenighthack.ktbuf.net.RpcMethodSpecifier
+import com.latenighthack.ktbuf.net.RpcResponse
+import com.latenighthack.ktbuf.net.RpcServerStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -33,6 +44,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -53,22 +65,26 @@ class FoundationLargeTest {
         val cacheName = "foundation-${kotlin.random.Random.nextLong()}"
     }
 
-    /** One client process: account + profile managers over a lockers client. */
-    private class Device(rpc: RpcClient, val persistence: Persistence = Persistence()) {
-        val account = AccountManagerImpl(KeyValueStore(persistence.accountKeys))
+    /**
+     * One client process: account + profile managers over a lockers client. Like a host, it opens
+     * one database for the process and builds each client (one per account) over it.
+     */
+    private class Device(rpc: RpcClient, val persistence: Persistence = Persistence(), signOutWaitMillis: Long = 10_000) {
+        val account = AccountManagerImpl(KeyValueStore(persistence.accountKeys), signOutWaitMillis = signOutWaitMillis)
         val profiles = MyProfilesManagerImpl(account)
         private val keys = AccountKeySource(account)
         private val profileKeys = ProfileKeySource(profiles, keys)
         private val rpcClient = rpc
+        val database = Database(
+            ConnectorStorage.configuration(persistence.cacheName, ProfilesStorage.definitions),
+            persistence.cache,
+        )
         lateinit var lockers: LockersClient
 
         suspend fun open(): Device {
             lockers = LockersClient.create(
                 rpcClient = rpcClient,
-                database = Database(
-                    ConnectorStorage.configuration(persistence.cacheName, ProfilesStorage.definitions),
-                    persistence.cache,
-                ),
+                database = database,
                 keyValueStore = KeyValueStore(persistence.connectorState),
                 keySource = keys,
                 appVersion = Version(0, 0, 1),
@@ -78,6 +94,16 @@ class FoundationLargeTest {
             account.start(lockers)
             profiles.start(lockers)
             return this
+        }
+
+        /** The host's sign-out: the account stops the managers, clears the client and revokes its key. */
+        suspend fun signOut(discardPendingChanges: Boolean = false): AccountManager.SignOutResult =
+            withContext(Dispatchers.Default) { account.signOut(listOf(profiles), discardPendingChanges) }
+
+        /** Rows the connector holds in this device's database, across all of its stores. */
+        suspend fun connectorRows(): Int {
+            val stores = ConnectorStorage.definitions.map { it.storeName }.toSet()
+            return database.transaction(stores, TransactionMode.READ_ONLY) { stores.sumOf { getAll(it).size } }
         }
 
         suspend fun createAccount(): ByteArray {
@@ -100,7 +126,8 @@ class FoundationLargeTest {
         fun accountStateClient() = lockers.typed(ACCOUNT_STATE, ::rawBytes, ::rawBytes)
     }
 
-    private suspend fun device(rpc: RpcClient, persistence: Persistence = Persistence()) = Device(rpc, persistence).open()
+    private suspend fun device(rpc: RpcClient, persistence: Persistence = Persistence(), signOutWaitMillis: Long = 10_000) =
+        Device(rpc, persistence, signOutWaitMillis).open()
 
     private suspend fun MyProfilesManager.names(ids: List<ProfileId>) =
         watchProfiles(ids).first { all -> all.all { it != null } }.map { it?.displayName() }
@@ -263,14 +290,21 @@ class FoundationLargeTest {
             other.ready()
             other.profiles.names(listOf(profileA))
 
-            device.account.signOut()
+            // The client's database holds account A's cached lockers until sign-out clears them.
+            assertTrue(device.connectorRows() > 0)
+            val clientA = device.lockers
+            assertTrue(device.signOut().serverSessionDestroyed)
             device.account.lifecycle.first { it is Lifecycle.SignedOut }
             assertFails { device.account.exportIdentity() }
             assertNull(device.profiles.getProfile(profileA))
             assertNull(device.profiles.sign(profileA, 1L, byteArrayOf(1)))
             assertEquals(emptyList(), device.profiles.getProfileList().first())
+            assertEquals(0, device.connectorRows(), "account A's cached lockers are gone from the database")
+            assertFailsWith<LockersClientClearedException> { clientA.getAllKnownLockers() }
 
-            // Switch: a brand-new account on the same device and managers.
+            // Switch: a brand-new account on the same device, managers and database, with a new client.
+            device.open()
+            assertEquals(emptyList(), device.lockers.getAllKnownLockers())
             val accountB = device.account.createAccount()
             assertFalse(accountA.contentEquals(accountB))
             val readyB = device.ready()
@@ -302,6 +336,82 @@ class FoundationLargeTest {
             assertEquals(before, device.profiles.getProfile(profileB)?.displayName())
 
             other.close()
+        }
+
+    @Test(timeout = 60_000)
+    fun `signing out offline with a pending change fails and keeps the account`() =
+        runSocialServerTest { server ->
+            val network = NetworkSwitch(server.rpcClient)
+            val device = device(network, signOutWaitMillis = 1_000)
+            val accountId = device.createAccount()
+            val profile = device.profiles.createProfile("Before")
+            val rows = device.connectorRows()
+
+            network.goOffline()
+            realTime { device.lockers.isConnected.first { !it } }
+            val rename = async(Dispatchers.Default) {
+                device.profiles.updateProfile(profile) { replaceDisclosure { displayName { value = "Offline Edit" } } }
+            }
+            realTime { network.heldRequests.first { it > 0 } }
+
+            val refused = assertFailsWith<AccountManager.PendingChangesException> { device.signOut() }
+            assertTrue(refused.offline)
+
+            // Nothing was stopped or cleared: the account, its cache and the pending write remain.
+            assertContentEquals(accountId, device.account.exportIdentity().accountId)
+            assertIs<Lifecycle.Ready>(device.account.lifecycle.value)
+            assertTrue(device.connectorRows() >= rows)
+            assertFalse(rename.isCompleted)
+
+            // Back online, the write lands and the managers still observe the account.
+            network.goOnline()
+            realTime { rename.await() }
+            realTime { device.profiles.watchProfile(profile).first { it?.displayName() == "Offline Edit" } }
+            realTime { device.lockers.awaitConnected() }
+            assertTrue(device.signOut().serverSessionDestroyed)
+            assertEquals(0, device.connectorRows())
+        }
+
+    @Test(timeout = 60_000)
+    fun `signing out offline can discard the pending change when the user chooses to`() =
+        runSocialServerTest { server ->
+            val network = NetworkSwitch(server.rpcClient)
+            val device = device(network, signOutWaitMillis = 1_000)
+            device.createAccount()
+            val profile = device.profiles.createProfile("Before")
+
+            // Another device of the same account shows what reached the server.
+            val other = device(server.rpcClient)
+            other.account.restoreAccount(device.account.exportIdentity().privateKey)
+            other.ready()
+            assertEquals(listOf("Before"), other.profiles.names(listOf(profile)))
+
+            network.goOffline()
+            realTime { device.lockers.isConnected.first { !it } }
+            val rename = async(Dispatchers.Default) {
+                runCatching { device.profiles.updateProfile(profile) { replaceDisclosure { displayName { value = "Discarded" } } } }
+            }
+            realTime { network.heldRequests.first { it > 0 } }
+            assertFailsWith<AccountManager.PendingChangesException> { device.signOut() }
+
+            // Offline, the server session cannot be destroyed: it is revoked here only.
+            assertFalse(device.signOut(discardPendingChanges = true).serverSessionDestroyed)
+            assertTrue(realTime { rename.await() }.isFailure)
+            device.account.lifecycle.first { it is Lifecycle.SignedOut }
+            assertFails { device.account.exportIdentity() }
+            assertEquals(0, device.connectorRows())
+
+            // The discarded write never reaches the server, even once the network is back.
+            network.goOnline()
+            withContext(Dispatchers.Default) { delay(500) }
+            assertEquals("Before", other.profiles.getProfile(profile)?.displayName())
+
+            // The device goes on with a new client for the next account.
+            device.open()
+            device.createAccount()
+            assertEquals(emptyList(), device.profiles.getProfileList().first())
+            other.close()
+            device.close()
         }
 
     @Test(timeout = 90_000)
@@ -336,7 +446,44 @@ class FoundationLargeTest {
             first.close()
         }
 
+    /**
+     * The device's network. Offline, the session stream drops and requests wait for the network to
+     * return, as a write does that is in flight when the device loses connectivity.
+     */
+    private class NetworkSwitch(private val delegate: RpcClient) : RpcClient {
+        private val online = MutableStateFlow(true)
+        val heldRequests = MutableStateFlow(0)
+
+        fun goOffline() { online.value = false }
+        fun goOnline() { online.value = true }
+
+        override suspend fun unaryCall(method: RpcMethodSpecifier, headers: Map<String, String>, request: ByteArray): RpcResponse {
+            if (!online.value) {
+                heldRequests.update { it + 1 }
+                try { online.first { it } } finally { heldRequests.update { it - 1 } }
+            }
+            return delegate.unaryCall(method, headers, request)
+        }
+
+        override suspend fun serverStreamingCall(
+            method: RpcMethodSpecifier,
+            block: suspend RpcServerStream.() -> Unit,
+            readyCallback: () -> Unit,
+        ) {
+            if (!online.value) throw unavailable()
+            coroutineScope {
+                val cut = launch { online.first { !it }; throw unavailable() }
+                try { delegate.serverStreamingCall(method, block, readyCallback) } finally { cut.cancel() }
+            }
+        }
+
+        private fun unavailable() = RpcResponseException(path = "test", verb = "POST", code = Codes.UNAVAILABLE, errorMessage = "offline")
+    }
+
     private companion object {
+        /** Waits on real servers need wall-clock time, not runTest's virtual time. */
+        suspend fun <T> realTime(block: suspend () -> T): T = withContext(Dispatchers.Default) { withTimeout(15_000) { block() } }
+
         /** The server's lock rejection, identical on the Kotlin and Go servers. */
         const val LOCKED = "locker is locked; a signing key is required"
 

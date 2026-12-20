@@ -2,7 +2,10 @@ package com.latenighthack.social.account.usecase
 
 import com.latenighthack.lockers.common.v1.RoomId
 import com.latenighthack.lockers.connector.LockersClient
+import com.latenighthack.ktstore.Database
+import com.latenighthack.ktstore.KeyValueStore
 import com.latenighthack.social.account.domain.AccountManager
+import com.latenighthack.social.runtime.DomainLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
@@ -28,7 +31,16 @@ private class FakeAccountManager : AccountManager {
     override suspend fun createAccount(): ByteArray { hasAccount = true; return ByteArray(33) }
     override suspend fun localAccountRoom(): RoomId? = null
     override suspend fun restoreAccount(privateKey: ByteArray): ByteArray { hasAccount = true; return ByteArray(33) }
-    override suspend fun signOut() { hasAccount = false }
+    var pendingChanges = false
+    override suspend fun signOut(
+        managers: Collection<DomainLifecycle>,
+        discardPendingChanges: Boolean,
+    ): AccountManager.SignOutResult {
+        if (pendingChanges && !discardPendingChanges) throw AccountManager.PendingChangesException(true, 0, 0)
+        hasAccount = false
+        return AccountManager.SignOutResult(serverSessionDestroyed = !pendingChanges)
+    }
+    override suspend fun finishInterruptedSignOut(database: Database, connectorState: KeyValueStore) = null
     override suspend fun exportIdentity(): AccountManager.Identity =
         AccountManager.Identity(ByteArray(33), ByteArray(32))
 }
@@ -44,8 +56,22 @@ class AccountUseCaseTest {
         assertEquals(33, created.accountId.size)
         assertTrue(manager.hasAccount)
 
-        val signedOut = SignOutUseCase(manager).signOut()
-        assertEquals(AccountResult.SignedOut, signedOut)
+        val signedOut = SignOutUseCase(manager, emptySet()).signOut()
+        assertEquals(AccountResult.SignedOut(serverSessionDestroyed = true), signedOut)
+        assertFalse(manager.hasAccount)
+    }
+
+    @Test
+    fun `pending changes keep the account until the user chooses to discard them`() = runTest {
+        val manager = FakeAccountManager()
+        CreateAccountUseCase(manager).create()
+        manager.pendingChanges = true
+        val signOut = SignOutUseCase(manager, emptySet())
+
+        assertEquals(AccountResult.PendingChanges, signOut.signOut())
+        assertTrue(manager.hasAccount)
+
+        assertEquals(AccountResult.SignedOut(serverSessionDestroyed = false), signOut.signOut(discardPendingChanges = true))
         assertFalse(manager.hasAccount)
     }
 }

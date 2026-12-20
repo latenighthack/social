@@ -69,8 +69,16 @@ class MessagesManagerIntegrationTest {
         val rooms: RoomsManagerImpl,
         val messages: MessagesManagerImpl,
         val drafts: DraftsManagerImpl,
-        val lockers: LockersClient,
+        var lockers: LockersClient,
+        private val connect: suspend () -> LockersClient,
     ) {
+        /** The host's sign-out: clear this account's client, then start every manager on a new one. */
+        suspend fun signOutAndReconnect() {
+            account.signOut(listOf(myProfiles, rooms, messages, drafts))
+            lockers = connect()
+            listOf(account, myProfiles, rooms, messages, drafts).forEach { it.start(lockers) }
+        }
+
         fun close() {
             drafts.stop()
             messages.stop()
@@ -109,14 +117,18 @@ class MessagesManagerIntegrationTest {
         val drafts = DraftsManagerImpl(database, session = account)
         messages.prepare()
         drafts.prepare()
-        val lockers = LockersClient.create(
-            rpcClient = rpcClient,
-            database = database,
-            keyValueStore = KeyValueStore(InMemoryKeyValueStoreDelegate()),
-            keySource = accountKeySource,
-            appVersion = Version(0, 0, 1),
-            lockKeySource = lockKeySourceFactory(roomsKeySource),
-        )
+        val connectorState = KeyValueStore(InMemoryKeyValueStoreDelegate())
+        val connect = suspend {
+            LockersClient.create(
+                rpcClient = rpcClient,
+                database = database,
+                keyValueStore = connectorState,
+                keySource = accountKeySource,
+                appVersion = Version(0, 0, 1),
+                lockKeySource = lockKeySourceFactory(roomsKeySource),
+            )
+        }
+        val lockers = connect()
         account.start(lockers)
         myProfiles.start(lockers)
         rooms.start(lockers)
@@ -124,7 +136,7 @@ class MessagesManagerIntegrationTest {
         drafts.start(lockers)
         account.createAccount()
         account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
-        return Party(account, myProfiles, rooms, messages, drafts, lockers)
+        return Party(account, myProfiles, rooms, messages, drafts, lockers, connect)
     }
 
     @Test(timeout = 30000)
@@ -221,7 +233,7 @@ class MessagesManagerIntegrationTest {
                     party.drafts.setText(room, "private draft")
                     party.messages.stop()
                     party.messages.send(room, Draft { text = "private queued message" })
-                    party.account.signOut()
+                    party.signOutAndReconnect()
                     party.account.createAccount()
                     // A new account is Ready once its private room is locked on the server.
                     party.account.lifecycle.first { it is AccountManager.Lifecycle.Ready }
