@@ -1,5 +1,6 @@
 package com.latenighthack.social.login.apple.domain
 
+import com.latenighthack.social.login.apple.domain.AppleSignInClient.UserCancelledException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.cinterop.BetaInteropApi
@@ -10,6 +11,8 @@ import platform.AuthenticationServices.ASAuthorizationAppleIDProvider
 import platform.AuthenticationServices.ASAuthorizationController
 import platform.AuthenticationServices.ASAuthorizationControllerDelegateProtocol
 import platform.AuthenticationServices.ASAuthorizationControllerPresentationContextProvidingProtocol
+import platform.AuthenticationServices.ASAuthorizationErrorCanceled
+import platform.AuthenticationServices.ASAuthorizationErrorDomain
 import platform.AuthenticationServices.ASAuthorizationScopeEmail
 import platform.AuthenticationServices.ASAuthorizationScopeFullName
 import platform.AuthenticationServices.ASPresentationAnchor
@@ -71,7 +74,7 @@ class IosAppleSignInClient(
                 controller: ASAuthorizationController,
                 didCompleteWithError: NSError,
             ) {
-                continuation.resumeWithException(RuntimeException(didCompleteWithError.localizedDescription))
+                continuation.resumeWithException(appleSignInFailure(didCompleteWithError))
             }
 
             override fun presentationAnchorForAuthorizationController(
@@ -102,3 +105,11 @@ class IosAppleSignInClient(
         return digest.joinToString("") { byte -> ((byte.toInt() and 0xff) + 0x100).toString(16).substring(1) }
     }
 }
+
+/** [UserCancelledException] for a dismissed sheet, otherwise a plain failure with the system's description. */
+internal fun appleSignInFailure(error: NSError): Exception =
+    if (error.domain == ASAuthorizationErrorDomain && error.code == ASAuthorizationErrorCanceled) {
+        UserCancelledException("the user cancelled Sign in with Apple")
+    } else {
+        RuntimeException(error.localizedDescription)
+    }

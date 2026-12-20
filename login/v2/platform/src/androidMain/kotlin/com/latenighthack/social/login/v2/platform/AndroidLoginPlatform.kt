@@ -10,6 +10,8 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.PublicKeyCredential
+import androidx.credentials.exceptions.CreateCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.google.android.gms.auth.blockstore.Blockstore
 import com.google.android.gms.auth.blockstore.DeleteBytesRequest
 import com.google.android.gms.auth.blockstore.RetrieveBytesRequest
@@ -17,6 +19,7 @@ import com.google.android.gms.auth.blockstore.StoreBytesData
 import com.google.android.gms.tasks.Task
 import com.latenighthack.social.login.v2.platform.LoginPlatform.PasskeyCredential
 import com.latenighthack.social.login.v2.platform.LoginPlatform.SecretStorage
+import com.latenighthack.social.login.v2.platform.LoginPlatform.UserCancelledException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -43,14 +46,22 @@ class AndroidLoginPlatform(private val context: Context) : LoginPlatform {
     private val deviceSecrets = context.getSharedPreferences("social.login.v2.device-secrets", Context.MODE_PRIVATE)
 
     override suspend fun registerPasskey(optionsJson: String, prfInput: ByteArray): PasskeyCredential {
-        val response = credentials.createCredential(context, CreatePublicKeyCredentialRequest(withPrf(optionsJson, prfInput)))
-            as CreatePublicKeyCredentialResponse
-        return takePrf(response.registrationResponseJson)
+        val response = try {
+            credentials.createCredential(context, CreatePublicKeyCredentialRequest(withPrf(optionsJson, prfInput)))
+        } catch (e: CreateCredentialCancellationException) {
+            throw UserCancelledException("the user cancelled the passkey prompt", e)
+        }
+        return takePrf((response as CreatePublicKeyCredentialResponse).registrationResponseJson)
     }
 
     override suspend fun assertPasskey(optionsJson: String, prfInput: ByteArray): PasskeyCredential {
         val request = GetCredentialRequest(listOf(GetPublicKeyCredentialOption(withPrf(optionsJson, prfInput))))
-        val credential = credentials.getCredential(context, request).credential as? PublicKeyCredential
+        val result = try {
+            credentials.getCredential(context, request)
+        } catch (e: GetCredentialCancellationException) {
+            throw UserCancelledException("the user cancelled the passkey prompt", e)
+        }
+        val credential = result.credential as? PublicKeyCredential
             ?: error("passkey assertion returned no public-key credential")
         return takePrf(credential.authenticationResponseJson)
     }

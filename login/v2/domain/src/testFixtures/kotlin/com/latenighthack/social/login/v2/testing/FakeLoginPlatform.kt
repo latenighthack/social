@@ -27,7 +27,7 @@ class FakePasskeys {
 /**
  * A device for tests: [synced] stands for the user's end-to-end-encrypted platform sync (iCloud
  * Keychain, Block Store backup) and is shared between devices; device-only secrets stay here.
- * [prfAvailable] = false models an authenticator without PRF; [canStoreSecrets] = false a browser.
+ * [prfAvailable] = false models an authenticator without PRF; [canStoreSecrets] = false a platform without secret storage.
  */
 class FakeLoginPlatform(
     val passkeys: FakePasskeys = FakePasskeys(),
