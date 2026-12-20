@@ -28,6 +28,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -52,11 +56,13 @@ class ContactsManagerImpl(
 
     override fun start(lockers: LockersClient) = run { socialTelemetry.event("contacts", "start"); (run observedOperation@ {
         runner.start(lockers) {
+        _isLoaded.value = false
              recoverTask(mutableTaskHealth) { run(lockers) } }
 
         }) }
     override fun stop() = run { socialTelemetry.event("contacts", "stop"); (run observedOperation@ {
         runner.stop()
+        _isLoaded.value = false
 
         }) }
     override suspend fun add(profileId: ProfileId): Unit = socialTelemetry.measure("contacts", "add") { (account.withAccount {
@@ -77,10 +83,27 @@ class ContactsManagerImpl(
         runner.stopAndJoin()
     }
 
-    // Warm the account room once the account is ready so the watch and mutations see current
-    // versions; the watch subscribes on its own too, so this is a best-effort head start.
+    private val _isLoaded = MutableStateFlow(false)
+    override val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
+    // Establishes [isLoaded] for each Ready account. `subscribeToRoom(waitForSubscription = true)` is
+    // the confirmation: the connector only reports a subscription confirmed after it has hydrated the
+    // room, i.e. fetched the server's snapshot (paged, with tombstones) and applied it to the local
+    // cache atomically, and a replacement session re-runs the same hydration before confirming. A
+    // revalidated read would not do: with a non-empty cache `getAllLockers`/`getLocker` revalidate in
+    // the background and return the cache immediately, and `watchAll` hydrates the same way. Once the
+    // wait returns, the cache that `watchContacts` reads holds the server's contacts. Offline, the wait
+    // simply doesn't return and [isLoaded] stays false while cached contacts remain watchable.
     private suspend fun run(lockers: LockersClient) {
-        contactsClient(lockers).subscribeToRoom(accountRoom(), waitForSubscription = false)
+        combine(account.lifecycle, account.generation) { state, epoch -> (state as? AccountManager.Lifecycle.Ready) to epoch }
+            .distinctUntilChanged { old, new ->
+                old.first?.accountId?.toList() == new.first?.accountId?.toList() && old.second == new.second
+            }.collectLatest { (ready, _) ->
+                _isLoaded.value = false
+                if (ready == null) return@collectLatest
+                contactsClient(lockers).subscribeToRoom(ready.privateRoom, waitForSubscription = true)
+                _isLoaded.value = true
+            }
     }
 
 
