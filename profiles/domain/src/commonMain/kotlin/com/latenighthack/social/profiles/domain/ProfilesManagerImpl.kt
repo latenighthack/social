@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import com.latenighthack.ktcrypto.Secp256r1PublicKey
 import com.latenighthack.ktcrypto.decode
 import com.latenighthack.ktstore.Database
-import com.latenighthack.lockers.common.RoomKeying
 import com.latenighthack.lockers.connector.LockersClient
 import com.latenighthack.lockers.connector.TypedLockerClient
 import com.latenighthack.lockers.connector.TypedLockerUpdate
@@ -32,13 +31,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
 
 /**
  * Observes profile lockers and mirrors them into memory + a persistent [ProfileStore]. Profiles
- * are loaded from the cache proactively at start and re-subscribed; live updates are parsed and
- * stored verbatim (verification deferred).
+ * are loaded from the cache proactively at start, then each cached or observed profile is followed
+ * through the connector's snapshot watch; updates are parsed and stored verbatim (verification
+ * deferred).
  */
 class ProfilesManagerImpl(
     private val database: Database,
@@ -62,11 +62,13 @@ class ProfilesManagerImpl(
             }
             if (!ready.isCompleted) ready.complete(Unit)
 
-            // Collect before (re)subscribing so the initial burst isn't missed. No ACK wait:
-            // offline, one unacked subscribe must not stall resubscription of the rest.
-            launch { client.allUpdates.collect { onUpdate(it) } }
-            cached.forEach { local ->
-                local.profileId?.let { client.subscribeToRoom(it.toRoomId(), waitForSubscription = false) }
+            // The connector restores its own subscriptions when it is created, so a change made
+            // while this device was offline can be accepted before this runs. Follow each profile
+            // through the connector's local snapshot rather than its live-only change stream.
+            followed.update { ids -> ids + cached.mapNotNull { it.profileId } }
+            val following = mutableSetOf<ProfileId>()
+            followed.collect { ids ->
+                ids.filter { following.add(it) }.forEach { launch { follow(client, it) } }
             }
             } catch (failure: Exception) {
                 if (!ready.isCompleted) ready.completeExceptionally(failure)
@@ -77,6 +79,7 @@ class ProfilesManagerImpl(
         }) }
     override fun stop() = run { socialTelemetry.event("profiles", "stop"); (run observedOperation@ {
         runner.stop()
+        followed.value = emptySet()
 
         }) }
     override suspend fun observe(profileId: ProfileId): Unit = socialTelemetry.measure("profiles", "observe") { (runner.command { observeOwned(profileId) }) }
@@ -89,6 +92,9 @@ class ProfilesManagerImpl(
 
     private val _profiles = MutableStateFlow<Map<ProfileId, Profile>>(emptyMap())
 
+    // Profiles to mirror: cached at start plus observed. Each is followed once per generation.
+    private val followed = MutableStateFlow<Set<ProfileId>>(emptySet())
+
     private val mutableTaskHealth = kotlinx.coroutines.flow.MutableStateFlow<TaskHealth>(TaskHealth.Idle)
     override val taskHealth = mutableTaskHealth.asStateFlow()
     private val runner = com.latenighthack.social.runtime.ManagerRunner(scope)
@@ -99,16 +105,33 @@ class ProfilesManagerImpl(
 
     override suspend fun stopAndJoin() {
         runner.stopAndJoin()
+        followed.value = emptySet()
     }
 
 
-    private suspend fun observeOwned(profileId: ProfileId) {
-        val lockers = lockers ?: error("observe requires start(lockers) first")
-        val client = profileClient(lockers)
-        client.subscribeToRoom(profileId.toRoomId(), waitForSubscription = false)
-        // The initial snapshot is local; server synchronization continues independently.
-        val cached = client.watch(profileId.toRoomId(), profileId.toProfileLockerId()).first()
-        if (cached is TypedLockerUpdate.Present) ingest(profileId, cached.value)
+    private fun observeOwned(profileId: ProfileId) {
+        lockers ?: error("observe requires start(lockers) first")
+        followed.update { it + profileId }
+    }
+
+    /**
+     * Mirrors one profile from the connector's local snapshot, which subscribes to its room and
+     * re-reads on every accepted change, so nothing accepted before this collects is missed. No
+     * ACK wait: offline, cached profiles still load. A locker that has never been present is only
+     * not yet hydrated, so absence counts as a deletion only after the profile was seen.
+     */
+    private suspend fun follow(client: TypedLockerClient<Profile>, profileId: ProfileId) {
+        var seen = false
+        client.watch(profileId.toRoomId(), profileId.toProfileLockerId()).collect { update ->
+            when (update) {
+                is TypedLockerUpdate.Present -> { seen = true; ingest(profileId, update.value) }
+                is TypedLockerUpdate.Deleted -> if (seen) {
+                    ready.await()
+                    _profiles.value = _profiles.value - profileId
+                    store.removeProfile(profileId)
+                }
+            }
+        }
     }
 
 
@@ -116,27 +139,15 @@ class ProfilesManagerImpl(
         _profiles.value.let { current -> ids.map { current[it] } }
 
 
-    private suspend fun onUpdate(update: TypedLockerUpdate<Profile>) {
-        val authority = RoomKeying.authorityKey(update.roomId) ?: return
-        val profileId = ProfileId { rawValue = authority }
-        when (update) {
-            is TypedLockerUpdate.Present -> ingest(profileId, update.value)
-            is TypedLockerUpdate.Deleted -> {
-                ready.await()
-                _profiles.value = _profiles.value - profileId
-                store.removeProfile(profileId)
-            }
-        }
-    }
-
     private suspend fun ingest(profileId: ProfileId, profile: Profile) {
         ready.await()
         val verified = verifyDisclosures(profileId, profile)
-        _profiles.value = _profiles.value + (profileId to verified)
+        // Persist before publishing, so a profile visible in memory is already cached.
         store.saveProfile(LocalProfile {
             this.profileId = profileId
             this.profile = verified
         })
+        _profiles.value = _profiles.value + (profileId to verified)
     }
 
     /** Keep only disclosures carrying a valid signature by the profile's own key (its id). */
