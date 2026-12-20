@@ -229,8 +229,12 @@ class FoundationLargeTest {
                 val restarted = Device(restartedNetwork, Persistence(accountKeys = first.persistence.accountKeys))
                 for ((device, network) in listOf(restored to restoredNetwork, restarted to restartedNetwork)) {
                     val seen = Collections.synchronizedList(mutableListOf<Pair<Boolean, List<ProfileId>>>())
+                    val combined = Collections.synchronizedList(mutableListOf<List<ProfileId>?>())
                     val watcher = launch(Dispatchers.Unconfined) {
                         device.profiles.isLoaded.collect { loaded -> seen += loaded to device.profiles.getProfileList().first() }
+                    }
+                    val combinedWatcher = launch(Dispatchers.Unconfined) {
+                        device.profiles.watchLoadedProfiles().collect { combined += it }
                     }
                     device.open()
                     if (device === restored) device.account.restoreAccount(identity)
@@ -247,6 +251,14 @@ class FoundationLargeTest {
                     // Stopping resets it.
                     device.profiles.stop()
                     assertFalse(device.profiles.isLoaded.value)
+
+                    // The combined view is null until loaded, then only ever the complete list, and
+                    // goes back to null on stop: it never pairs "loaded" with a stale or empty list.
+                    withTimeout(5_000) { while (synchronized(combined) { combined.lastOrNull() } != null) delay(10) }
+                    combinedWatcher.cancelAndJoin()
+                    val values = synchronized(combined) { combined.toList() }
+                    assertTrue(values.filterNotNull().isNotEmpty(), "watchLoadedProfiles never loaded: $values")
+                    assertTrue(values.filterNotNull().all { it == listOf(profile) }, "watchLoadedProfiles emitted a stale list: $values")
                     device.close()
                 }
                 first.close()

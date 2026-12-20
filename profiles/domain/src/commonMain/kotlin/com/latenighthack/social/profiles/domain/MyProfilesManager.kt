@@ -66,6 +66,15 @@ interface MyProfilesManager {
      */
     val isLoaded: StateFlow<Boolean>
 
+    /**
+     * [isLoaded] and [getProfileList] as one consistent value: null until the current account's
+     * profiles are confirmed with the server, then the complete list (empty means "no profiles").
+     * Each emission is taken from a single snapshot, so a consumer never sees "loaded" next to a
+     * stale or reset list, including across sign-out and account change. Prefer it to combining the
+     * two separately.
+     */
+    fun watchLoadedProfiles(): Flow<List<ProfileId>?>
+
     fun getProfile(id: ProfileId): Profile?
     fun watchProfile(id: ProfileId): Flow<Profile?>
     fun getProfiles(ids: List<ProfileId>): List<Profile?>

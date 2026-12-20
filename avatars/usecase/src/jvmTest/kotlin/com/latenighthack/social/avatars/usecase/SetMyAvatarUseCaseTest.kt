@@ -32,6 +32,7 @@ class SetMyAvatarUseCaseTest {
     private class FakeMyProfiles(private val profileId: ProfileId?) : MyProfilesManager {
         override fun getProfileList(): Flow<List<ProfileId>> = flowOf(listOfNotNull(profileId))
         override val isLoaded: StateFlow<Boolean> = MutableStateFlow(true)
+        override fun watchLoadedProfiles(): Flow<List<ProfileId>?> = flowOf(listOfNotNull(profileId))
         override suspend fun hasProfileCached(): Boolean = profileId != null
         override suspend fun updateProfile(profileId: ProfileId, builder: ProfileBuilder.() -> Unit) = error("unused")
         override fun start(lockers: LockersClient) = error("unused")

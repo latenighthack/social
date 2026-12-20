@@ -1,6 +1,7 @@
 package com.latenighthack.social.profiles.usecase
 
 import com.latenighthack.social.profiles.domain.MyProfilesManager
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 
 /**
@@ -12,7 +13,6 @@ class HasProfileUseCase(
     private val myProfiles: MyProfilesManager,
 ) {
     suspend fun check(): Boolean {
-        myProfiles.isLoaded.first { it }
-        return myProfiles.getProfileList().first().isNotEmpty()
+        return myProfiles.watchLoadedProfiles().filterNotNull().first().isNotEmpty()
     }
 }

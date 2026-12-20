@@ -28,7 +28,7 @@ here before shipping a new feature.
 | 19 | gwb (reserved) | — | — | reserved for widgets growth | open |
 | 20–39 | unallocated | | | | open |
 | 40 | slowpost client (mail) | — | account | Slowpost mail state | **owner-only**: read only by the owner's Slowpost client; account room ROOM lock |
-| 41 | slowpost client (friends) | — | rendezvous | Slowpost friend exchange | open: read by both parties of the exchange |
+| 41 | slowpost client (friends) | — | rendezvous | Slowpost friend replies | open: both friends must read it; contents are sealed to the recipient's mailbox key |
 | 42+ | unallocated | | | | open |
 
 ## Access (Go server)

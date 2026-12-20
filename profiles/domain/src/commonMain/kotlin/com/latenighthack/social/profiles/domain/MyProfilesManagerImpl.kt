@@ -126,6 +126,20 @@ class MyProfilesManagerImpl(
             if (current != null && current == loaded && epoch == loadedEpoch) profiles.keys.toList() else emptyList()
         }.distinctUntilChanged()
 
+    override fun watchLoadedProfiles(): Flow<List<ProfileId>?> =
+        // Any change re-reads every state flow's current value, so the result is one snapshot. The
+        // writers keep it consistent: the list is complete before [_isLoaded] turns true, and
+        // [_isLoaded] turns false before the list is reset.
+        combine(_profiles, _isLoaded, account.owner, account.generation, loadedOwner) { _, _, _, _, _ -> loadedProfilesSnapshot() }
+            .combine(loadedGeneration) { _, _ -> loadedProfilesSnapshot() }
+            .distinctUntilChanged()
+
+    private fun loadedProfilesSnapshot(): List<ProfileId>? {
+        val current = account.owner.value
+        val consistent = current != null && current == loadedOwner.value && account.generation.value == loadedGeneration.value
+        return if (consistent && _isLoaded.value) _profiles.value.keys.toList() else null
+    }
+
     override suspend fun hasProfileCached(): Boolean {
         val lockers = lockers ?: return false
         val accountRoom = account.localAccountRoom() ?: return false
@@ -155,9 +169,9 @@ class MyProfilesManagerImpl(
                         old.first?.accountId?.toList() == new.first?.accountId?.toList() && old.second == new.second
                     }.collectLatest { (ready, epoch) ->
                 val accountRoom = ready?.privateRoom
+                _isLoaded.value = false
                 keyPairs.value = emptyMap()
                 _profiles.value = emptyMap()
-                _isLoaded.value = false
                 loadedOwner.value = ready?.accountId?.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
                         loadedGeneration.value = epoch
                         if (loadedOwner.value != account.owner.value || epoch != account.generation.value) return@collectLatest
