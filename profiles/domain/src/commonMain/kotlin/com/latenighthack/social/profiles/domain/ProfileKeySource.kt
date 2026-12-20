@@ -20,6 +20,9 @@ import com.latenighthack.lockers.connector.RoomReadAuthority
  * which only that keyspace's lock covers, are attested by the profile key, and everything else
  * goes to [fallback] when it is a read authority too (the account's key source is). A whole
  * profile room has no ROOM lock, so nothing can attest it.
+ *
+ * Which reads require an attestation is the account's policy (owner-only keyspaces 1, 2, 8 and 10
+ * and whole-room reads), so it asks [fallback]; the profile keyspace it attests itself is open.
  */
 class ProfileKeySource(
     private val myProfiles: MyProfilesManagerImpl,
@@ -41,4 +44,7 @@ class ProfileKeySource(
         }
         return (fallback as? RoomReadAuthority)?.attest(room, keyspace, preimage)
     }
+
+    override fun requiresAttestation(room: RoomId, keyspace: LockerKeyspace?): Boolean =
+        (fallback as? RoomReadAuthority)?.requiresAttestation(room, keyspace) ?: false
 }
