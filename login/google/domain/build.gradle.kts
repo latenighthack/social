@@ -4,6 +4,12 @@ plugins {
 
 kotlin {
     sourceSets {
+        val commonTest by getting {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation(libs.coroutines.test)
+            }
+        }
         val androidMain by getting {
             dependencies {
                 // Native Google sign-in: Credential Manager + the Google id credential type.
